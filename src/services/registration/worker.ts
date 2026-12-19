@@ -1,5 +1,6 @@
 import { OffsetClock } from '../../common/clock.js';
 import { createPool } from '../../common/db.js';
+import { instanceId } from '../../common/instance.js';
 import { createLogger } from '../../common/logger.js';
 import { startRelay } from '../../common/outbox.js';
 import { createRedis } from '../../common/redis.js';
@@ -37,7 +38,7 @@ startConsumer({
   redis,
   stream: streamName('scoring'),
   group: 'registration',
-  consumer: `registration-${process.pid}`,
+  consumer: `registration-${instanceId}`,
   logger,
   versions: currentVersions(['ObjectionRaised', 'ObjectionUpheld', 'ObjectionRejected']),
   handler: async (event) => {

@@ -42,6 +42,7 @@ export interface ScoringHarness {
   adminToken(): string;
   hub(hubId: string): HubClient;
   addCandidate(rollNo: string, shift: number, version?: number, applicantId?: string): Promise<string>;
+  markAttendance(rollNo: string, status: 'PRESENT' | 'ABSENT', times?: number): Promise<boolean[]>;
   events(type: string): Promise<{ aggregate_id: string; payload: any }[]>;
   clearQueue(): Promise<void>;
   close(): Promise<void>;
@@ -126,7 +127,7 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
     jwtSecret: config.jwtSecret,
     async resetState() {
       await pool.query(
-        'TRUNCATE objections, normalised_scores, shift_stats, normalisation_versions, revision_runs, score_failures, score_changes, scores, answer_keys, key_shifts, key_versions, review_items, sheet_duplicates, sheets, scan_batches, candidates, outbox, inbox CASCADE',
+        'TRUNCATE objections, normalised_scores, shift_stats, normalisation_versions, revision_runs, score_failures, score_changes, scores, answer_keys, key_shifts, key_versions, review_items, sheet_duplicates, sheets, scan_batches, candidates, attendance, outbox, inbox CASCADE',
       );
     },
     api: (method, path, opts = {}) => request(method, path, opts.token, opts.body),
@@ -134,6 +135,22 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
     adminToken: () => signToken({ sub: 'admin-1', role: 'admin' }, config.jwtSecret),
     hub: (hubId) =>
       new HubClient({ baseUrl: url, hubId, token: signToken({ sub: hubId, role: 'hub' }, config.jwtSecret) }),
+    async markAttendance(rollNo, status, times = 1) {
+      const envelope = buildEnvelope(
+        'allocation',
+        {
+          type: 'AttendanceRecorded',
+          aggregateId: rollNo,
+          payload: { recordId: randomUUID(), rollNo, centreId: 'c1', late: false, flag: null, status },
+        },
+        new Date(),
+      );
+      const out: boolean[] = [];
+      for (let i = 0; i < times; i += 1) {
+        out.push(await scan.handleAllocationEvent(envelope));
+      }
+      return out;
+    },
     async addCandidate(rollNo, shift, version = 1, applicantId = randomUUID()) {
       await scan.handleAllocationEvent(
         buildEnvelope(

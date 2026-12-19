@@ -36,21 +36,32 @@ If a port is taken (for example a `npm run dev:*` server left running), `docker 
 
 ### Containers
 
-| Container | Runs | Memory limit |
-|---|---|---|
-| postgres | one database and one login per service | 384 MB |
-| redis | streams and queues, AOF every second, 192 MB max, no eviction | 256 MB |
-| s3 | SeaweedFS | 384 MB |
-| migrate | one shot, runs all migrations, exits | 192 MB |
-| sims | payment gateway simulator | 128 MB |
-| registration | API and worker (outbox relay, payment sweeper, refund sender) | 192 MB |
-| allocation | API, worker, admit card worker | 320 MB |
-| scoring | API, worker, scan worker, score worker | 320 MB |
-| results | API and worker (announcer) | 192 MB |
+Every API and every worker kind is its own container, all from one image (`parikshahub-app`). The command decides what runs: `node dist/src/launch.js services/<service>/<entrypoint>`.
 
-Limits add up to about 2.2 GB. Idle use measured about 640 MB.
+| Container | Runs | Port | Memory limit |
+|---|---|---|---|
+| postgres | one database and one login per service | 5432 | 384 MB |
+| redis | streams and queues, AOF every second, 192 MB max, no eviction | 6379 | 256 MB |
+| s3 | SeaweedFS | 8333 | 384 MB |
+| migrate | one shot, runs all migrations, exits | | 192 MB |
+| sims | payment gateway, messaging vendor and department simulators | 4001, 4002 | 160 MB |
+| registration | API | 3001 | 160 MB |
+| registration-worker | outbox relay, payment sweeper, refund sender, event consumers | | 160 MB |
+| allocation | API | 3002 | 320 MB |
+| allocation-worker | outbox relay, event consumers | | 192 MB |
+| allocation-cards | admit card worker (BullMQ) and its requeue sweeper | | 256 MB |
+| scoring | API | 3003 | 192 MB |
+| scoring-worker | outbox relay, event consumers (cards, attendance) | | 192 MB |
+| scoring-scan | sheet reading worker (BullMQ) and its requeue sweeper | | 192 MB |
+| scoring-score | scoring, normalisation and key revision loop | | 256 MB |
+| results | API | 3004 | 192 MB |
+| results-worker | outbox relay, consumers, announcer | | 192 MB |
+| notifications | API (receipts, departments, audit) | 3005 | 160 MB |
+| notifications-worker | outbox relay, consumers, sender, department pusher | | 192 MB |
 
-Each app container runs one Node process through `src/launch.ts`, which starts the named entrypoints together. That keeps memory low on a small laptop. In a real setup each worker would be its own container so it can be scaled alone. The code does not change for that, only the command.
+The limits are caps, not reservations. They add up to about 3.8 GB, which is more than my Docker Desktop budget of about 3 GB, so I set Node's heap lower than each cap and counted on the real use being much less. On a Linux VM each idle Node process used about 75 MB, so the whole stack idle should be around 1.5 GB (postgres 275, s3 150, the Node processes about 1 GB). That is an estimate from the VM, I have not measured the split stack in Docker Desktop. If the laptop struggles, `docker compose stop` the workers you do not need for the scenario you are looking at.
+
+To run more copies of a worker or kill one, see "Scaling or killing one worker" in the README. Workers have no health check, so `stack:up` does not wait for them. `docker compose ps` shows whether they run.
 
 ### Auth
 
@@ -108,7 +119,7 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | `GET :3001/admin/audit/refunds` | refund without an upheld objection, upheld with no refund, wrong amount, duplicate refund events |
 | `GET :3002/admin/audit/allocation` | seat limits, one seat each, special seats |
 | `GET :3002/admin/audit/admit-cards` | one ready card per version, cards match seats |
-| `GET :3003/admin/audit/scans` | duplicate sheets, review items on the wrong sheet, unknown roll numbers, stuck RECEIVED sheets |
+| `GET :3003/admin/audit/scans` | duplicate sheets, review items on the wrong sheet, unknown roll numbers, stuck RECEIVED sheets, sheets read for a roll that is marked absent |
 | `GET :3003/admin/audit/scoring` | mark arithmetic, no sheet on an old key, normalisation current, open and failed runs |
 | `GET :3003/admin/audit/objections` | rulings without a fee, two ruling events |
 | `GET :3004/admin/audit/results` | published rows agree with the staged scores and ranks |
@@ -122,7 +133,8 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 
 | What happened | What to do |
 |---|---|
-| A worker container died | `docker compose restart <service>`. Stuck card jobs are reclaimed after `ADMIT_STALL_MS`. The scoring loop just continues because the database holds the work. Nothing is lost. |
+| A worker container died | `docker compose start <worker>` (or `restart`). Messages the dead consumer had read but not finished are taken over by a consumer in the same group after 30 seconds idle, and go to `dlq.<group>` only after 5 tries. Stuck card jobs are reclaimed after `ADMIT_STALL_MS`. The scoring loop just continues because the database holds the work. Nothing is lost. |
+| A sheet is in the review queue with reason `ABSENT_CANDIDATE` | The roll number was marked absent by an attendance batch, so the sheet is not read as a normal one. `GET :3003/admin/review` shows it. If the candidate really sat the exam: `POST :3003/admin/review/<id>/release` (optional `{"note":"..."}`). That reads the sheet, scores it and marks the roll present. If the sheet is not theirs: `POST :3003/admin/review/<id>/reject`. To enter it by hand: `/resolve`. Normalisation and publication wait until it is dealt with. |
 | Redis was wiped or restarted without its data | Queues are rebuilt by sweepers: pending cards after `ADMIT_REQUEUE_AFTER_MS`, `RECEIVED` sheets the same way. Streams are empty, so events that were not consumed yet are not delivered. The outbox still has them. To send them again: `UPDATE outbox SET published_at = NULL WHERE id > <last good id>` in that service's database. Consumers skip what they already applied. I have not tried this on a real incident. |
 | Payment gateway is down | Payments stay PENDING. The sweeper keeps asking. Nobody can start a second attempt while one is pending, on purpose. |
 | A payment is DISPUTED (callback and query disagree, or a late success on a failed payment) | An admin looks at the gateway and calls `POST :3001/admin/payments/<id>/resolve-dispute` with `{"outcome":"SUCCEEDED"}` or `FAILED`. |
@@ -140,6 +152,45 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | Attendance looks wrong | `GET :3002/admin/attendance/conflicts` lists records flagged for the wrong centre, an unknown roll or no seat, and rolls scanned at more than one centre. |
 | Dead letter stream has messages | Read them, fix the cause, then re-add the message to the source stream by hand. There is no tool for this. |
 | Tests or runner fail because of leftover data | `npm run stack:reset`. |
+
+## Results day and admit card day
+
+This is the plan I would follow. It is not tested at 9 lakh, only the pieces are (see solution.md sections 7 and 8).
+
+**What the load looks like.** Admit card day is mostly writes and file generation: 9 lakh PDFs, then a burst of downloads. Results day is almost all reads on one route, the lookup, plus one bulk send to every candidate and every department at the publish minute.
+
+**What scales and how.**
+- The lookup is one primary key read behind a clock check. Run more `results` containers behind a load balancer, then a read replica. Nothing in it is per instance except the wrong guess counter, which lives in Redis.
+- Admit cards: add `allocation-cards` containers. Work is chunks of 500 on a queue, an urgent re-issue has its own queue and is not stuck behind the bulk run.
+- Sheet reading and scoring: add `scoring-scan` and `scoring-score` containers. They share work with `FOR UPDATE SKIP LOCKED` and the job rows in Postgres.
+- Notifications: add `notifications-worker` containers. The vendor rate limit is the real ceiling, see below.
+
+**What breaks first, in my order of worry.**
+1. Postgres connections and CPU on the results database during the lookup spike. Put a pooler in front and a read replica for the lookup.
+2. The messaging vendor. If it allows 60 messages a second, 9 lakh results messages take about 4 hours. The queue drains in order of age and a 429 does not use up tries. Candidates can see their result on the site long before the last SMS is out, that is the point of keeping the lookup separate from the send.
+3. Redis. It is one instance. If it dies, nothing is lost (the outbox and the job rows are in Postgres) but streams stop until it is back.
+4. Normalisation. It is one transaction over all sheets today. At 9 lakh it needs to run per shift in chunks, which I did not build. Do it well before result day, not on it.
+5. The payment gateway on the fee days. That is outside our control.
+
+**How queues drain.** An event is written with the change, copied to Redis by the relay, and applied by each consumer once. If a consumer is slow the stream just gets longer, nothing is dropped. Redis keeps pending messages per consumer, another consumer takes over idle ones, and after 5 failed tries a message goes to `dlq.<group>` and raises an alert. Admit card chunks and sheet reads are BullMQ jobs with a database row behind them, and a sweeper re-adds a job that Redis lost.
+
+**How marks and money stay correct.** Keys, scores, normalisations and published results are append only and a database trigger refuses edits. A correction is a new revision, never an update. The publish minute is checked on every lookup against the injected clock, so a candidate cannot see a result early even if a cache or a replica is ahead. Every payment and refund has a fixed idempotency key, so a retry or a repeated event cannot charge or refund twice. The audits recompute these from the raw rows.
+
+**What to watch, and when to act.** I did not build a metrics stack. Today the audits and events above are what exist. This is what I would alert on:
+
+| Signal | Where it comes from | Act when |
+|---|---|---|
+| Lookup latency and 5xx | proxy or load balancer logs, not in this repo | p95 over 500 ms for 5 minutes, or any 5xx burst |
+| Consumer lag | `XINFO GROUPS ev.<service>` (lag and pending) | lag growing for 5 minutes, or pending that does not fall |
+| Dead letters and parked events | `XLEN dlq.<group>`, `XLEN parked.<group>` | any message |
+| Result not announced | `GET :3004/admin/results/revisions`, look at `announcedAt` after the publish minute | `announcedAt` still null a minute after `publishAt` |
+| Sheets stuck | `SheetQuarantined`, `SheetScoringFailed`, `WAITING_FOR_SHEETS` revision | any, before normalisation day |
+| Money | `PaymentDisputed`, `RefundFailed`, fees and refunds audits | any |
+| Messages | `NotificationGaveUp`, `DepartmentNoticeFailed`, notifications audit | gave up rate above 1%, or any department failure |
+| Database | connections and CPU from the host | connections over 80% of the limit |
+| Redis | memory against the 192 MB cap (`noeviction`) | over 70% |
+
+**Rough monthly cost.** These are my guesses from list prices as I remember them, not looked up and not quoted. For the month around results: managed Postgres with a read replica about Rs 40,000 to 60,000, managed Redis about Rs 8,000, six to ten small app instances about Rs 30,000 to 50,000, object storage for about 100 GB of cards and 300 GB of scans about Rs 3,000, a load balancer and logs about Rs 10,000. That is roughly Rs 1 to 1.3 lakh. The messages cost more than the servers: 9 lakh candidates and about three messages each (admit card, result, a retry or WhatsApp fallback) at Rs 0.15 to 0.25 per SMS is about Rs 4 to 7 lakh, and WhatsApp costs more per message. If the sums matter, ask the vendor for the real price first.
 
 ## Controlling time
 
@@ -176,7 +227,7 @@ This section is about how I built this, because the brief asks for it.
 **What I decided.** The scope (the minimum scenarios first, then the extras that were cheap), the order of work, and what to leave out. I also took the open questions in the brief and made the calls in `decisions.md`. Five of those decisions were never confirmed by anyone else, they are listed at the top of that file and in solution.md section 6.
 
 **How I checked it.** I did not trust code just because it looked right.
-- Every slice had tests that I ran and committed before the next one. About 150 tests.
+- Every slice had tests that I ran and committed before the next one. 219 tests at the end.
 - A random test runs hundreds of random operations with duplicated, late and reordered events, then checks every invariant by recomputing marks and ranks independently.
 - I broke the code on purpose (clock gate, tie-break, refund key, inbox dedupe, grace period, dropped question marking) to see if the checks notice. The random test missed some of them completely and caught others on only a few seeds. The full list is in solution.md section 9.
 - The scenario runner runs against the real Docker stack and checks the gateway's own ledger, not only our database.

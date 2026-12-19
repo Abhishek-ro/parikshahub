@@ -174,3 +174,54 @@ describe('scenario 15: attendance recorded offline and uploaded late', () => {
     expect((await h.api('GET', '/admin/attendance/summary', { token: hubToken('hub-1') })).status).toBe(403);
   });
 });
+
+describe('scenario 15: a candidate marked absent', () => {
+  it('stores the absent mark, announces it, and counts it apart from candidates with no record', async () => {
+    const s = await seed(4);
+    const res = await send('hub-1', 'b1', [
+      { recordId: 'a0', rollNo: s.rolls[0], centreId: s.centreOf[0], scannedAt: minutesAgo(200), status: 'ABSENT' },
+      { recordId: 'a1', rollNo: s.rolls[1], centreId: s.centreOf[1], scannedAt: minutesAgo(200), status: 'PRESENT' },
+      { recordId: 'a2', rollNo: s.rolls[2], centreId: s.centreOf[2], scannedAt: minutesAgo(200) },
+    ]);
+    expect(res.json).toMatchObject({ recorded: 3, conflicts: 0 });
+    const stored = await h.pool.query(`SELECT record_id, status FROM attendance_records ORDER BY record_id`);
+    expect(stored.rows).toEqual([
+      { record_id: 'a0', status: 'ABSENT' },
+      { record_id: 'a1', status: 'PRESENT' },
+      { record_id: 'a2', status: 'PRESENT' },
+    ]);
+    const events = await h.events('AttendanceRecorded');
+    expect(events.map((e) => [e.payload.recordId, e.payload.status]).sort()).toEqual([
+      ['a0', 'ABSENT'],
+      ['a1', 'PRESENT'],
+      ['a2', 'PRESENT'],
+    ]);
+    const summary = await h.api('GET', '/admin/attendance/summary', { token: h.adminToken() });
+    expect(summary.json).toMatchObject({ allocated: 4, present: 2, markedAbsent: 1, absent: 2 });
+  });
+
+  it('a present mark wins over an absent one whichever order they arrive in, and the clash is listed', async () => {
+    const s = await seed(2);
+    await send('hub-1', 'b1', [{ recordId: 'x1', rollNo: s.rolls[0], centreId: s.centreOf[0], scannedAt: minutesAgo(300), status: 'ABSENT' }]);
+    await send('hub-1', 'b2', [{ recordId: 'x2', rollNo: s.rolls[0], centreId: s.centreOf[0], scannedAt: minutesAgo(100), status: 'PRESENT' }]);
+    await send('hub-1', 'b3', [{ recordId: 'y1', rollNo: s.rolls[1], centreId: s.centreOf[1], scannedAt: minutesAgo(100), status: 'PRESENT' }]);
+    await send('hub-1', 'b4', [{ recordId: 'y2', rollNo: s.rolls[1], centreId: s.centreOf[1], scannedAt: minutesAgo(300), status: 'ABSENT' }]);
+    const summary = await h.api('GET', '/admin/attendance/summary', { token: h.adminToken() });
+    expect(summary.json).toMatchObject({ allocated: 2, present: 2, markedAbsent: 0, absent: 0 });
+    const conflicts = await h.api('GET', '/admin/attendance/conflicts', { token: h.adminToken() });
+    expect(conflicts.json.markedPresentAndAbsent.map((r: any) => r.rollNo).sort()).toEqual([...s.rolls].sort());
+  });
+
+  it('refuses to reuse a record id with a different status, and keeps working for callers that send no status', async () => {
+    const s = await seed(1);
+    const when = minutesAgo(100);
+    const base = { recordId: 'same', rollNo: s.rolls[0], centreId: s.centreOf[0], scannedAt: when };
+    await send('hub-1', 'b1', [base]);
+    const flip = await send('hub-1', 'b2', [{ ...base, status: 'ABSENT' }]);
+    expect(flip.json).toMatchObject({ recorded: 0, conflicts: 1 });
+    const again = await send('hub-1', 'b3', [{ ...base, status: 'PRESENT' }]);
+    expect(again.json).toMatchObject({ recorded: 0, duplicates: 1 });
+    const bad = await send('hub-1', 'b4', [{ ...base, recordId: 'z', status: 'GONE' }]);
+    expect(bad.status).toBe(400);
+  });
+});

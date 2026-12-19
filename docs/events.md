@@ -70,7 +70,7 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | `AllocationRunCompleted` | runId | runId, seq, kind (FULL or CANCELLATION), centreId, scope, assigned, unallocated, inputHash | None |
 | `CentreCancelled` | centreId | centreId, affectedApplicants | None |
 | `AdmitCardIssued` | applicantId | applicantId, version, rollNo, centreId, centreName, district, shift, reason | scoring keeps (roll number, shift, newest card version) so it knows who a sheet belongs to. notifications keeps the roll number and sends an admit card notice. |
-| `AttendanceRecorded` | recordId | recordId, rollNo, applicantId, centreId (claimed), seatCentreId, shift, scannedAt, receivedAt, late, flag (UNKNOWN_ROLL, NO_SEAT, WRONG_CENTRE or null), hubId | None |
+| `AttendanceRecorded` | recordId | recordId, rollNo, applicantId, centreId (claimed), seatCentreId, shift, scannedAt, receivedAt, late, flag (UNKNOWN_ROLL, NO_SEAT, WRONG_CENTRE or null), hubId, status (PRESENT or ABSENT, added after the first version, still v1 because it only adds a field, older events without it count as PRESENT) | scoring keeps the status per roll number. PRESENT always wins over ABSENT, in either order. An ABSENT roll makes a scanned sheet go to review instead of being read. |
 
 ### scoring
 
@@ -78,7 +78,7 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 |---|---|---|---|
 | `SheetReceived` | sheetId | sheetId, hubId, batchId, sheetNo, contentHash | None |
 | `SheetRead` | sheetId | sheetId, rollNo, shift, questions, source | None |
-| `SheetSentToReview` | sheetId | sheetId, reason, detail | None |
+| `SheetSentToReview` | sheetId | sheetId, reason, detail. Reason `ABSENT_CANDIDATE` means the roll number is marked absent. | None |
 | `SheetQuarantined` | sheetId | sheetId, attempts, reason | None. This is the alert for a corrupt file. |
 | `SheetRejected` | sheetId | sheetId, reason, and rejectedBy (admin reject) or reviewedBy (review reject) | None |
 | `SheetScoringFailed` | sheetId | sheetId, keyVersion, reason | None. Blocks normalisation until rejected. |
@@ -105,6 +105,23 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | `NotificationGaveUp` | applicantId | applicantId, kind, ref, reason | None. SMS and WhatsApp both failed. This is the alert for a person to call someone. |
 | `DepartmentNoticeDelivered` | departmentId:revision | departmentId, revision, attempts, error (null) | None |
 | `DepartmentNoticeFailed` | departmentId:revision | departmentId, revision, attempts, error | None. The alert for a department that refused a notice or stayed down. |
+
+### How a department checks a notice
+
+A department registers a webhook URL. For every published revision the notifications service sends one `POST` to it with a JSON body:
+
+```
+{ "revision": 3, "normalisationVersion": 2, "candidates": 240,
+  "publishAt": "2026-...", "supersedes": 2, "reason": "key revision",
+  "meritListPath": "/merit?revision=3" }
+```
+
+Two headers matter:
+
+- `idempotency-key: <departmentId>:<revision>`. The same key is sent on every retry. A department that already handled this key answers 200 and does nothing again.
+- `x-signature`: hex HMAC SHA-256 of the raw request body, keyed with the department secret (`DEPARTMENT_SECRET`, a fake dev value in `.env.example`). The department computes the same HMAC over the raw bytes it received, compares, and answers 401 on a mismatch. It must not re-serialise the JSON first, the bytes have to be the ones that arrived.
+
+A 2xx marks the notice DELIVERED. A 5xx, 408, 429 or a timeout is retried with a growing delay. Any other 4xx marks it FAILED at once and raises `DepartmentNoticeFailed`. The notice carries no marks. To read the list, the department calls `GET /merit` on the results service with its own department token. If a newer revision is published while an older one is still waiting, the older one is marked SUPERSEDED and never sent after the newer.
 
 ## Versions
 

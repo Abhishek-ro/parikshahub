@@ -21,7 +21,7 @@ npm run stack:up
 npm run scenarios
 ```
 
-`stack:up` builds one image and starts Postgres, Redis, an S3 store, a vendor and gateway simulator and the five services. The first build takes a few minutes. It waits until everything is healthy.
+`stack:up` builds one image and starts Postgres, Redis, an S3 store, the simulators, the five services and eight workers, each in its own container. The first build takes a few minutes. It waits until the APIs are healthy.
 
 `npm run scenarios` then plays a whole exam through the real APIs: 240 applicants, payments with faults, allocation, a centre cancelled, admit cards, scanned sheets (some corrupt), answer keys and a key revision, normalisation, results at a set minute, objections and refunds. It prints a line per check and ends with how many passed. It takes about 3 minutes. It needs a clean stack, so run `npm run stack:reset` and `npm run stack:up` again before a second run.
 
@@ -40,6 +40,28 @@ Stop it with `npm run stack:down`. `npm run stack:reset` also deletes the data.
 | 3005 | notifications (sms, whatsapp, pushes to departments) |
 | 4001 | payment gateway simulator |
 | 4002 | messaging vendor and department simulator |
+
+## Scaling or killing one worker
+
+Every worker runs in its own container from the same image (`registration-worker`, `allocation-worker`, `allocation-cards`, `scoring-worker`, `scoring-scan`, `scoring-score`, `results-worker`, `notifications-worker`). The five APIs are separate containers too. Workers have no ports, so you can run more copies:
+
+```
+docker compose up -d --scale scoring-score=3
+docker compose ps
+```
+
+Each copy joins the same Redis consumer group or the same queue, so they share the work. Each one gets its own consumer name (host name and process id), so Redis does not mix them up. Go back with `--scale scoring-score=1`.
+
+To see that nothing is lost when one dies:
+
+```
+docker compose kill scoring-score
+docker compose start scoring-score
+```
+
+What a stopped worker leaves behind is taken back by the sweepers and by Redis reclaiming idle messages, see `docs/operations.md` ("When something breaks"). Two copies of `registration-worker` both run the payment sweeper, so the gateway can be asked about the same payment twice. The answer is applied once, it is only a wasted call. The APIs have ports, so scale them behind a proxy, not with `--scale` as is.
+
+I have run the split on a Linux VM as separate processes (scenarios 1 to 4 passed). I have not run it in Docker Desktop on Windows yet.
 
 ## Web pages
 
@@ -66,6 +88,17 @@ npm run token -- hub hub-1
 
 Send it as `Authorization: Bearer <token>`. The full route list is in `docs/openapi.yaml`.
 
+There is no login screen. These are the demo logins, one per role. Each prints a signed token that lasts 7 days.
+
+| Role | Command | Can do |
+|---|---|---|
+| candidate | comes back from `POST /applicants` | own application, payment, seat, admit card, objection, refund |
+| hub | `npm run token -- hub hub-1` | upload sheets and attendance for hub `hub-1` only |
+| reviewer | `npm run token -- reviewer` | review queue, rulings on objections |
+| admin | `npm run token -- admin` | centres, allocation, keys, normalisation, results, audits |
+| department | `npm run token -- department` | read a merit list |
+| ops | `npm run token -- ops` | read only audits and summaries |
+
 If a service gets an event with a version newer than it understands, it parks it instead of failing. Look at them with `npm run parked -- list` and put them back with `npm run parked -- replay <group>` once the new code is running.
 
 ## Tests
@@ -78,7 +111,7 @@ npm run infra:up
 npm test
 ```
 
-About 205 tests in 20 files, including a random test that fires duplicated, late and reordered events at the system and checks every invariant after each run, and tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
+About 219 tests in 21 files, including a random test that fires duplicated, late and reordered events at the system and checks every invariant after each run, and tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
 
 ## Load test
 
@@ -122,7 +155,7 @@ Run the last two in separate terminals. In PowerShell set the variable first: `$
 
 ## What is not built
 
-Written out in `docs/solution.md` (sections 5 and 9). The main ones: the notifications, department push and attendance work is built on my reading of scenarios 13, 14 and 15 (I did not have the brief text, see `docs/solution.md` section 6), a message can still go out on both sms and whatsapp, the lookup limit is per roll number only (no per IP limit), no real event upcaster exists yet, nothing is deployed, and allocation, admit cards and normalisation were not measured at 9 lakh.
+Written out in `docs/solution.md` (sections 5 and 9). The main ones: scenario 14 sends every registered department a notice only (the brief has no model for posts or selection, so there is no per post routing), a message can still go out on both sms and whatsapp, the lookup limit is per roll number only (no per IP limit), no real event upcaster exists yet, nothing is deployed, and allocation, admit cards and normalisation were not measured at 9 lakh.
 
 ## Assumptions I made without confirmation
 

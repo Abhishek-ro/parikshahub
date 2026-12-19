@@ -3,7 +3,7 @@ import { Queue, Worker } from 'bullmq';
 import { z } from 'zod';
 import { bullConnection } from '../../common/bull.js';
 import type { Clock } from '../../common/clock.js';
-import { tx, type Pool } from '../../common/db.js';
+import { tx, type Client, type Pool } from '../../common/db.js';
 import { envelopeSchema, type EventEnvelope } from '../../common/events.js';
 import { HttpError } from '../../common/http.js';
 import { processOnce } from '../../common/inbox.js';
@@ -50,6 +50,11 @@ const admitCardIssuedSchema = z.object({
   shift: z.number().int().min(1),
 });
 
+const attendanceRecordedSchema = z.object({
+  rollNo: z.string().regex(ROLL_PATTERN),
+  status: z.enum(['PRESENT', 'ABSENT']).default('PRESENT'),
+});
+
 export const manualReadingSchema = z.object({
   rollNo: z.string().regex(ROLL_PATTERN),
   answers: z.array(z.enum(MARKS).nullable()).min(1).max(500),
@@ -78,6 +83,7 @@ export interface ScanAudit {
   reviewSheetsWithoutOpenItem: string[];
   openItemsOnNonReviewSheets: number[];
   readSheetsOfUnknownRoll: string[];
+  readSheetsOfAbsentCandidates: string[];
   quarantinedWithoutAlert: string[];
   stuckReceived: number;
 }
@@ -86,6 +92,12 @@ interface SheetRow {
   id: string;
   object_key: string;
   attempts: number;
+}
+
+type ReviewReason = 'ROLL_UNREADABLE' | 'UNKNOWN_ROLL' | 'SMUDGED_MARKS' | 'CONFLICT' | 'ABSENT_CANDIDATE';
+
+async function lockRoll(client: Client, roll: string): Promise<void> {
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`attendance:${roll}`]);
 }
 
 function isUniqueViolation(err: unknown): boolean {
@@ -110,6 +122,9 @@ export class ScanService {
 
   async handleAllocationEvent(raw: EventEnvelope): Promise<boolean> {
     const event = envelopeSchema.parse(raw);
+    if (event.type === 'AttendanceRecorded') {
+      return this.handleAttendance(event);
+    }
     if (event.type !== 'AdmitCardIssued') {
       return false;
     }
@@ -124,6 +139,58 @@ export class ScanService {
         [payload.rollNo, payload.applicantId, payload.shift, payload.version],
       );
     });
+  }
+
+  private async handleAttendance(event: EventEnvelope): Promise<boolean> {
+    const payload = attendanceRecordedSchema.parse(event.payload);
+    const { pool, clock } = this.deps;
+    return processOnce(pool, 'scoring', event, async (client) => {
+      const now = clock.now();
+      await lockRoll(client, payload.rollNo);
+      await client.query(
+        `INSERT INTO attendance (roll_no, status, source, updated_at) VALUES ($1, $2, 'ATTENDANCE', $3)
+         ON CONFLICT (roll_no) DO UPDATE SET status = 'PRESENT', updated_at = EXCLUDED.updated_at
+           WHERE EXCLUDED.status = 'PRESENT' AND attendance.status <> 'PRESENT'`,
+        [payload.rollNo, payload.status, now],
+      );
+      const current = await client.query<{ status: string }>(`SELECT status FROM attendance WHERE roll_no = $1`, [
+        payload.rollNo,
+      ]);
+      if (current.rows[0]?.status === 'ABSENT') {
+        await this.holdReadSheet(client, now, payload.rollNo);
+      }
+    });
+  }
+
+  private async holdReadSheet(client: Client, now: Date, roll: string): Promise<void> {
+    const detail = `roll number ${roll} is marked absent`;
+    const held = await client.query<{ id: string }>(
+      `UPDATE sheets SET status = 'REVIEW', last_error = $2 WHERE roll_no = $1 AND status = 'READ' RETURNING id`,
+      [roll, detail],
+    );
+    for (const row of held.rows) {
+      await client.query(
+        `INSERT INTO review_items (sheet_id, reason, detail, created_at) VALUES ($1, 'ABSENT_CANDIDATE', $2, $3)
+         ON CONFLICT (sheet_id) DO UPDATE
+           SET reason = 'ABSENT_CANDIDATE', detail = EXCLUDED.detail, status = 'OPEN',
+               resolved_by = NULL, resolution = NULL, resolved_at = NULL, created_at = EXCLUDED.created_at`,
+        [row.id, detail, now],
+      );
+      await addEvent(
+        client,
+        PRODUCER,
+        { type: 'SheetSentToReview', aggregateId: row.id, payload: { sheetId: row.id, reason: 'ABSENT_CANDIDATE', detail } },
+        now,
+      );
+    }
+  }
+
+  private async markPresent(client: Client, now: Date, roll: string): Promise<void> {
+    await client.query(
+      `INSERT INTO attendance (roll_no, status, source, updated_at) VALUES ($1, 'PRESENT', 'REVIEW', $2)
+       ON CONFLICT (roll_no) DO UPDATE SET status = 'PRESENT', source = 'REVIEW', updated_at = EXCLUDED.updated_at`,
+      [roll, now],
+    );
   }
 
   async openBatch(
@@ -422,6 +489,20 @@ export class ScanService {
     try {
       return await tx(pool, async (client) => {
         const now = clock.now();
+        await lockRoll(client, roll);
+        const absent = await client.query(`SELECT 1 FROM attendance WHERE roll_no = $1 AND status = 'ABSENT'`, [roll]);
+        if (absent.rows.length > 0) {
+          return this.reviewInTx(
+            client,
+            now,
+            sheetId,
+            'ABSENT_CANDIDATE',
+            `roll number ${roll} is marked absent`,
+            roll,
+            null,
+            answers,
+          );
+        }
         const updated = await client.query(
           `UPDATE sheets SET status = 'READ', roll_no = $2, shift = $3, answers = $4, source = 'SCAN', read_at = $5
            WHERE id = $1 AND status = 'RECEIVED'`,
@@ -462,35 +543,47 @@ export class ScanService {
 
   private async sendToReview(
     sheetId: string,
-    reason: 'ROLL_UNREADABLE' | 'UNKNOWN_ROLL' | 'SMUDGED_MARKS' | 'CONFLICT',
+    reason: ReviewReason,
     detail: string,
     roll: string | null,
     relatedSheetId: string | null,
   ): Promise<'review' | 'skipped'> {
     const { pool, clock } = this.deps;
-    return tx(pool, async (client) => {
-      const now = clock.now();
-      const updated = await client.query(
-        `UPDATE sheets SET status = 'REVIEW', roll_no = $2, last_error = $3
-         WHERE id = $1 AND status = 'RECEIVED'`,
-        [sheetId, roll, detail],
-      );
-      if (updated.rowCount === 0) {
-        return 'skipped' as const;
-      }
-      await client.query(
-        `INSERT INTO review_items (sheet_id, reason, detail, related_sheet_id, created_at)
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (sheet_id) DO NOTHING`,
-        [sheetId, reason, detail, relatedSheetId, now],
-      );
-      await addEvent(
-        client,
-        PRODUCER,
-        { type: 'SheetSentToReview', aggregateId: sheetId, payload: { sheetId, reason, detail } },
-        now,
-      );
-      return 'review' as const;
-    });
+    return tx(pool, async (client) =>
+      this.reviewInTx(client, clock.now(), sheetId, reason, detail, roll, relatedSheetId, null),
+    );
+  }
+
+  private async reviewInTx(
+    client: Client,
+    now: Date,
+    sheetId: string,
+    reason: ReviewReason,
+    detail: string,
+    roll: string | null,
+    relatedSheetId: string | null,
+    answers: Answer[] | null,
+  ): Promise<'review' | 'skipped'> {
+    const updated = await client.query(
+      `UPDATE sheets SET status = 'REVIEW', roll_no = $2, last_error = $3, answers = COALESCE($4::jsonb, answers)
+       WHERE id = $1 AND status = 'RECEIVED'`,
+      [sheetId, roll, detail, answers ? JSON.stringify(answers) : null],
+    );
+    if (updated.rowCount === 0) {
+      return 'skipped';
+    }
+    await client.query(
+      `INSERT INTO review_items (sheet_id, reason, detail, related_sheet_id, created_at)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (sheet_id) DO NOTHING`,
+      [sheetId, reason, detail, relatedSheetId, now],
+    );
+    await addEvent(
+      client,
+      PRODUCER,
+      { type: 'SheetSentToReview', aggregateId: sheetId, payload: { sheetId, reason, detail } },
+      now,
+    );
+    return 'review';
   }
 
   async listReview(status: string, limit: number) {
@@ -509,8 +602,9 @@ export class ScanService {
     try {
       return await tx(pool, async (client) => {
         const now = clock.now();
-        const item = await client.query<{ sheet_id: string; status: string }>(
-          `SELECT sheet_id, status FROM review_items WHERE id = $1 FOR UPDATE`,
+        await lockRoll(client, input.rollNo);
+        const item = await client.query<{ sheet_id: string; status: string; reason: string }>(
+          `SELECT sheet_id, status, reason FROM review_items WHERE id = $1 FOR UPDATE`,
           [reviewId],
         );
         const row = item.rows[0];
@@ -532,6 +626,9 @@ export class ScanService {
            WHERE id = $1 AND status = 'REVIEW'`,
           [row.sheet_id, input.rollNo, shift, JSON.stringify(input.answers), now],
         );
+        if (row.reason === 'ABSENT_CANDIDATE') {
+          await this.markPresent(client, now, input.rollNo);
+        }
         await client.query(
           `UPDATE review_items SET status = 'RESOLVED', resolved_by = $2, resolution = 'MANUAL_ENTRY', resolved_at = $3
            WHERE id = $1`,
@@ -555,6 +652,88 @@ export class ScanService {
           now,
         );
         return { sheetId: row.sheet_id, rollNo: input.rollNo, shift };
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new HttpError(409, 'another sheet is already read for this roll number', 'roll_has_sheet');
+      }
+      throw err;
+    }
+  }
+
+  async releaseReview(reviewId: number, reviewer: string, note: string | undefined) {
+    const { pool, clock } = this.deps;
+    try {
+      return await tx(pool, async (client) => {
+        const now = clock.now();
+        const peek = await client.query<{ roll_no: string | null }>(
+          `SELECT s.roll_no FROM review_items r JOIN sheets s ON s.id = r.sheet_id WHERE r.id = $1`,
+          [reviewId],
+        );
+        if (!peek.rows[0]) {
+          throw new HttpError(404, 'review item not found', 'not_found');
+        }
+        if (peek.rows[0].roll_no) {
+          await lockRoll(client, peek.rows[0].roll_no);
+        }
+        const item = await client.query<{ sheet_id: string; status: string; reason: string }>(
+          `SELECT sheet_id, status, reason FROM review_items WHERE id = $1 FOR UPDATE`,
+          [reviewId],
+        );
+        const row = item.rows[0];
+        if (!row) {
+          throw new HttpError(404, 'review item not found', 'not_found');
+        }
+        if (row.status !== 'OPEN') {
+          throw new HttpError(409, 'review item is already closed', 'already_closed');
+        }
+        if (row.reason !== 'ABSENT_CANDIDATE') {
+          throw new HttpError(422, 'only a sheet held for an absent candidate can be released', 'not_an_absent_item');
+        }
+        const sheet = await client.query<{ roll_no: string | null; answers: unknown[] | null }>(
+          `SELECT roll_no, answers FROM sheets WHERE id = $1 FOR UPDATE`,
+          [row.sheet_id],
+        );
+        const held = sheet.rows[0];
+        if (!held?.roll_no || !held.answers) {
+          throw new HttpError(409, 'the held sheet has no readings to release', 'no_readings');
+        }
+        const candidate = await client.query<{ shift: number }>(`SELECT shift FROM candidates WHERE roll_no = $1`, [
+          held.roll_no,
+        ]);
+        const shift = candidate.rows[0]?.shift;
+        if (shift === undefined) {
+          throw new HttpError(422, 'roll number has no admit card', 'unknown_roll');
+        }
+        await this.markPresent(client, now, held.roll_no);
+        await client.query(
+          `UPDATE sheets SET status = 'READ', shift = $2, source = COALESCE(source, 'SCAN'), read_at = COALESCE(read_at, $3)
+           WHERE id = $1 AND status = 'REVIEW'`,
+          [row.sheet_id, shift, now],
+        );
+        await client.query(
+          `UPDATE review_items SET status = 'RESOLVED', resolved_by = $2, resolution = $3, resolved_at = $4
+           WHERE id = $1`,
+          [reviewId, reviewer, note ? `RELEASED_AS_PRESENT: ${note}` : 'RELEASED_AS_PRESENT', now],
+        );
+        await addEvent(
+          client,
+          PRODUCER,
+          {
+            type: 'SheetRead',
+            aggregateId: row.sheet_id,
+            payload: {
+              sheetId: row.sheet_id,
+              rollNo: held.roll_no,
+              shift,
+              questions: held.answers.length,
+              source: 'SCAN',
+              reviewedBy: reviewer,
+            },
+          },
+          now,
+        );
+        return { sheetId: row.sheet_id, rollNo: held.roll_no, shift };
       });
     } catch (err) {
       if (isUniqueViolation(err)) {
@@ -627,6 +806,10 @@ export class ScanService {
       `SELECT s.id FROM sheets s LEFT JOIN candidates c ON c.roll_no = s.roll_no
        WHERE s.status = 'READ' AND c.roll_no IS NULL LIMIT 100`,
     );
+    const readButAbsent = await pool.query<{ id: string }>(
+      `SELECT s.id FROM sheets s JOIN attendance a ON a.roll_no = s.roll_no
+       WHERE s.status = 'READ' AND a.status = 'ABSENT' LIMIT 100`,
+    );
     const noAlert = await pool.query<{ id: string }>(
       `SELECT s.id FROM sheets s
        WHERE s.status = 'QUARANTINED'
@@ -642,6 +825,7 @@ export class ScanService {
       reviewSheetsWithoutOpenItem: reviewNoItem.rows.map((r) => r.id),
       openItemsOnNonReviewSheets: itemOnWrongSheet.rows.map((r) => r.id),
       readSheetsOfUnknownRoll: unknownRoll.rows.map((r) => r.id),
+      readSheetsOfAbsentCandidates: readButAbsent.rows.map((r) => r.id),
       quarantinedWithoutAlert: noAlert.rows.map((r) => r.id),
       stuckReceived: stuck.rows[0]?.n ?? 0,
     };
@@ -651,6 +835,7 @@ export class ScanService {
       result.reviewSheetsWithoutOpenItem.length === 0 &&
       result.openItemsOnNonReviewSheets.length === 0 &&
       result.readSheetsOfUnknownRoll.length === 0 &&
+      result.readSheetsOfAbsentCandidates.length === 0 &&
       result.quarantinedWithoutAlert.length === 0;
     return result;
   }

@@ -423,6 +423,27 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/Ok' }
         '409': { $ref: '#/components/responses/Error' }
+  /admin/review/{reviewId}/release:
+    post:
+      tags: [scoring]
+      summary: Release a sheet that was held because the roll number is marked absent (reviewer, admin)
+      description: |
+        Only for review items with reason `ABSENT_CANDIDATE`, others answer 422. The sheet is read
+        with the answers it already has and gets scored. The roll number becomes present. Unknown id
+        answers 404.
+      parameters: [{ $ref: '#/components/parameters/reviewId' }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string, minLength: 3, maxLength: 500 }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /admin/review/{reviewId}/reject:
     post:
       tags: [scoring]
@@ -472,6 +493,7 @@ paths:
     get:
       tags: [scoring]
       summary: Scan audit (admin, ops)
+      description: Includes `readSheetsOfAbsentCandidates`, sheets that are READ although the roll number is marked absent. It should be empty.
       responses:
         '200': { $ref: '#/components/responses/Ok' }
   /admin/keys/initial:
@@ -746,7 +768,7 @@ paths:
       description: |
         Port 3002. Each record keeps its own scan time. A record id sent again is a duplicate and
         changes nothing. A record id reused for another roll number or scan time is reported as a
-        conflict and not stored. A record for another centre than the candidate's seat, a roll number
+        conflict and not stored. The same applies to a record id sent again with another status. A record for another centre than the candidate's seat, a roll number
         that does not exist or a candidate without a seat is stored and flagged.
       parameters:
         - { name: hubId, in: path, required: true, schema: { type: string } }
@@ -771,6 +793,11 @@ paths:
                       rollNo: { type: string, pattern: '^PH26\d{7}$' }
                       centreId: { type: string }
                       scannedAt: { type: string, format: date-time }
+                      status:
+                        type: string
+                        enum: [PRESENT, ABSENT]
+                        default: PRESENT
+                        description: ABSENT marks the roll number as absent. A scanned answer sheet for it is held for review. PRESENT wins over ABSENT whichever arrives first.
       responses:
         '200': { $ref: '#/components/responses/Ok' }
         '400': { $ref: '#/components/responses/Error' }
@@ -778,13 +805,13 @@ paths:
   /admin/attendance/summary:
     get:
       tags: [allocation]
-      summary: Present and absent per centre and shift, and totals (admin, ops)
+      summary: Present and absent per centre and shift, and totals, with `markedAbsent` (admin, ops)
       responses:
         '200': { $ref: '#/components/responses/Ok' }
   /admin/attendance/conflicts:
     get:
       tags: [allocation]
-      summary: Flagged records and rolls scanned at more than one centre (admin, ops)
+      summary: Flagged records, rolls scanned at more than one centre, and rolls marked both present and absent (`markedPresentAndAbsent`) (admin, ops)
       parameters:
         - { $ref: '#/components/parameters/limit' }
       responses:

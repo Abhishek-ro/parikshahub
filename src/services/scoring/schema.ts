@@ -25,6 +25,17 @@ export const candidates = pgTable('candidates', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const attendance = pgTable(
+  'attendance',
+  {
+    rollNo: text('roll_no').primaryKey(),
+    status: text('status').notNull(),
+    source: text('source').notNull().default('ATTENDANCE'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [check('attendance_status', sql`${t.status} in ('PRESENT', 'ABSENT')`)],
+);
+
 export const scanBatches = pgTable(
   'scan_batches',
   {
@@ -99,7 +110,7 @@ export const reviewItems = pgTable(
     check('review_items_status', sql`${t.status} in ('OPEN', 'RESOLVED', 'REJECTED')`),
     check(
       'review_items_reason',
-      sql`${t.reason} in ('ROLL_UNREADABLE', 'UNKNOWN_ROLL', 'SMUDGED_MARKS', 'CONFLICT')`,
+      sql`${t.reason} in ('ROLL_UNREADABLE', 'UNKNOWN_ROLL', 'SMUDGED_MARKS', 'CONFLICT', 'ABSENT_CANDIDATE')`,
     ),
   ],
 );

@@ -16,6 +16,7 @@ export const attendanceBatchSchema = z.object({
         rollNo: z.string().regex(/^PH26\d{7}$/),
         centreId: ref,
         scannedAt: z.iso.datetime({ offset: true }),
+        status: z.enum(['PRESENT', 'ABSENT']).default('PRESENT'),
       }),
     )
     .min(1)
@@ -69,7 +70,10 @@ export class AttendanceService {
       if (!earlier) {
         seen.set(r.recordId, r);
       } else {
-        const same = earlier.rollNo === r.rollNo && Date.parse(earlier.scannedAt) === Date.parse(r.scannedAt);
+        const same =
+          earlier.rollNo === r.rollNo &&
+          Date.parse(earlier.scannedAt) === Date.parse(r.scannedAt) &&
+          earlier.status === r.status;
         duplicatesInBatch.push({ recordId: r.recordId, outcome: same ? 'DUPLICATE' : 'CONFLICT', flag: null, late: false });
       }
     }
@@ -110,9 +114,9 @@ export class AttendanceService {
       const inserted = await client.query<{ record_id: string }>(
         `INSERT INTO attendance_records
            (record_id, hub_id, batch_id, roll_no, applicant_id, centre_id, seat_centre_id, shift,
-            scanned_at, received_at, late, flag)
+            scanned_at, received_at, late, flag, status)
          SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::uuid[], $6::text[], $7::text[],
-                              $8::int[], $9::timestamptz[], $10::timestamptz[], $11::boolean[], $12::text[])
+                              $8::int[], $9::timestamptz[], $10::timestamptz[], $11::boolean[], $12::text[], $13::text[])
          ON CONFLICT (record_id) DO NOTHING
          RETURNING record_id`,
         [
@@ -128,6 +132,7 @@ export class AttendanceService {
           rows.map(() => now.toISOString()),
           rows.map((x) => x.late),
           rows.map((x) => x.flag),
+          rows.map((x) => x.r.status),
         ],
       );
       const stored = new Set(inserted.rows.map((x) => x.record_id));
@@ -137,8 +142,8 @@ export class AttendanceService {
         notStored.length === 0
           ? []
           : (
-              await client.query<{ record_id: string; roll_no: string; scanned_at: Date }>(
-                `SELECT record_id, roll_no, scanned_at FROM attendance_records WHERE record_id = ANY($1::text[])`,
+              await client.query<{ record_id: string; roll_no: string; scanned_at: Date; status: string }>(
+                `SELECT record_id, roll_no, scanned_at, status FROM attendance_records WHERE record_id = ANY($1::text[])`,
                 [notStored.map((x) => x.r.recordId)],
               )
             ).rows;
@@ -177,13 +182,18 @@ export class AttendanceService {
               receivedAt: now.toISOString(),
               late: x.late,
               flag: x.flag,
+              status: x.r.status,
               hubId,
             },
           });
           continue;
         }
         const old = existingOf.get(x.r.recordId);
-        const same = old !== undefined && old.roll_no === x.r.rollNo && old.scanned_at.getTime() === Date.parse(x.r.scannedAt);
+        const same =
+          old !== undefined &&
+          old.roll_no === x.r.rollNo &&
+          old.scanned_at.getTime() === Date.parse(x.r.scannedAt) &&
+          old.status === x.r.status;
         if (same) {
           duplicates += 1;
           notes.push({ recordId: x.r.recordId, outcome: 'DUPLICATE', flag: null, late: false });
@@ -210,12 +220,27 @@ export class AttendanceService {
 
   async summary() {
     const { pool } = this.deps;
-    const perSlot = await pool.query<{ centre_id: string; shift: number; allocated: number; present: number }>(
+    const perSlot = await pool.query<{
+      centre_id: string;
+      shift: number;
+      allocated: number;
+      present: number;
+      marked_absent: number;
+    }>(
       `SELECT s.centre_id, s.shift,
               count(sa.applicant_id)::int AS allocated,
               count(sa.applicant_id) FILTER (
-                WHERE EXISTS (SELECT 1 FROM attendance_records ar WHERE ar.applicant_id = sa.applicant_id)
-              )::int AS present
+                WHERE EXISTS (
+                  SELECT 1 FROM attendance_records ar WHERE ar.applicant_id = sa.applicant_id AND ar.status = 'PRESENT'
+                )
+              )::int AS present,
+              count(sa.applicant_id) FILTER (
+                WHERE EXISTS (
+                  SELECT 1 FROM attendance_records ar WHERE ar.applicant_id = sa.applicant_id AND ar.status = 'ABSENT'
+                ) AND NOT EXISTS (
+                  SELECT 1 FROM attendance_records ar WHERE ar.applicant_id = sa.applicant_id AND ar.status = 'PRESENT'
+                )
+              )::int AS marked_absent
        FROM slots s LEFT JOIN seat_assignments sa ON sa.slot_id = s.id
        GROUP BY s.centre_id, s.shift
        ORDER BY s.centre_id, s.shift`,
@@ -232,6 +257,7 @@ export class AttendanceService {
       shift: r.shift,
       allocated: r.allocated,
       present: r.present,
+      markedAbsent: r.marked_absent,
       absent: r.allocated - r.present,
     }));
     const t = totals.rows[0];
@@ -243,6 +269,7 @@ export class AttendanceService {
       hubs: t?.hubs ?? 0,
       allocated: slots.reduce((sum, s) => sum + s.allocated, 0),
       present: slots.reduce((sum, s) => sum + s.present, 0),
+      markedAbsent: slots.reduce((sum, s) => sum + s.markedAbsent, 0),
       absent: slots.reduce((sum, s) => sum + s.absent, 0),
       slots,
     };
@@ -263,7 +290,14 @@ export class AttendanceService {
        ORDER BY roll_no LIMIT $1`,
       [limit],
     );
-    return { flagged: flagged.rows, atMoreThanOneCentre: many.rows };
+    const both = await pool.query(
+      `SELECT roll_no AS "rollNo"
+       FROM attendance_records GROUP BY roll_no
+       HAVING count(*) FILTER (WHERE status = 'PRESENT') > 0 AND count(*) FILTER (WHERE status = 'ABSENT') > 0
+       ORDER BY roll_no LIMIT $1`,
+      [limit],
+    );
+    return { flagged: flagged.rows, atMoreThanOneCentre: many.rows, markedPresentAndAbsent: both.rows };
   }
 
   async audit() {

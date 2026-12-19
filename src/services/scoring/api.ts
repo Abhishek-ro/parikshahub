@@ -82,6 +82,12 @@ export function buildApi(
     res.json(await scan.resolveReview(id, req.auth?.sub ?? 'unknown', input));
   });
 
+  app.post('/admin/review/:id/release', auth, requireRole('reviewer', 'admin'), async (req, res) => {
+    const id = z.coerce.number().int().min(1).parse(req.params.id);
+    const input = z.object({ note: z.string().min(3).max(500).optional() }).parse(req.body ?? {});
+    res.json(await scan.releaseReview(id, req.auth?.sub ?? 'unknown', input.note));
+  });
+
   app.post('/admin/review/:id/reject', auth, requireRole('reviewer', 'admin'), async (req, res) => {
     const id = z.coerce.number().int().min(1).parse(req.params.id);
     const input = z.object({ reason: z.string().min(3).max(500) }).parse(req.body);

@@ -130,12 +130,14 @@ export const attendanceRecords = pgTable(
     receivedAt: timestamp('received_at', { withTimezone: true }).notNull(),
     late: boolean('late').notNull(),
     flag: text('flag'),
+    status: text('status').notNull().default('PRESENT'),
   },
   (t) => [
     index('attendance_roll_idx').on(t.rollNo, t.scannedAt),
     index('attendance_applicant_idx').on(t.applicantId),
     index('attendance_centre_idx').on(t.centreId),
     check('attendance_flag', sql`${t.flag} is null or ${t.flag} in ('UNKNOWN_ROLL', 'NO_SEAT', 'WRONG_CENTRE')`),
+    check('attendance_status', sql`${t.status} in ('PRESENT', 'ABSENT')`),
   ],
 );
 

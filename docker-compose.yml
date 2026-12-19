@@ -97,10 +97,10 @@ services:
 
   registration:
     <<: *app
-    command: ["node", "dist/src/launch.js", "services/registration/server", "services/registration/worker"]
+    command: ["node", "dist/src/launch.js", "services/registration/server"]
     environment:
       <<: *env
-      NODE_OPTIONS: --max-old-space-size=128
+      NODE_OPTIONS: --max-old-space-size=96
     ports:
       - "3001:3001"
     depends_on:
@@ -116,11 +116,26 @@ services:
       timeout: 3s
       retries: 20
       start_period: 10s
-    mem_limit: 192m
+    mem_limit: 160m
+
+  registration-worker:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/registration/worker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=96
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      sims:
+        condition: service_healthy
+    mem_limit: 160m
 
   allocation:
     <<: *app
-    command: ["node", "dist/src/launch.js", "services/allocation/server", "services/allocation/worker", "services/allocation/cardWorker"]
+    command: ["node", "dist/src/launch.js", "services/allocation/server"]
     environment:
       <<: *env
       NODE_OPTIONS: --max-old-space-size=192
@@ -141,12 +156,40 @@ services:
       start_period: 10s
     mem_limit: 320m
 
-  scoring:
+  allocation-worker:
     <<: *app
-    command: ["node", "dist/src/launch.js", "services/scoring/server", "services/scoring/worker", "services/scoring/scanWorker", "services/scoring/scoreWorker"]
+    command: ["node", "dist/src/launch.js", "services/allocation/worker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    mem_limit: 192m
+
+  allocation-cards:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/allocation/cardWorker"]
     environment:
       <<: *env
       NODE_OPTIONS: --max-old-space-size=192
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    mem_limit: 256m
+
+  scoring:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/scoring/server"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
     ports:
       - "3003:3003"
     depends_on:
@@ -162,11 +205,52 @@ services:
       timeout: 3s
       retries: 20
       start_period: 10s
-    mem_limit: 320m
+    mem_limit: 192m
+
+  scoring-worker:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/scoring/worker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    mem_limit: 192m
+
+  scoring-scan:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/scoring/scanWorker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    mem_limit: 192m
+
+  scoring-score:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/scoring/scoreWorker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=192
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    mem_limit: 256m
 
   results:
     <<: *app
-    command: ["node", "dist/src/launch.js", "services/results/server", "services/results/worker"]
+    command: ["node", "dist/src/launch.js", "services/results/server"]
     environment:
       <<: *env
       NODE_OPTIONS: --max-old-space-size=128
@@ -185,15 +269,25 @@ services:
       start_period: 10s
     mem_limit: 192m
 
-  notifications:
+  results-worker:
     <<: *app
-    command: ["node", "dist/src/launch.js", "services/notifications/server", "services/notifications/worker"]
+    command: ["node", "dist/src/launch.js", "services/results/worker"]
     environment:
       <<: *env
       NODE_OPTIONS: --max-old-space-size=128
-      NOTIFY_RECEIPT_TIMEOUT_MS: "8000"
-      NOTIFY_SMS_PER_SECOND: "60"
-      NOTIFY_WHATSAPP_PER_SECOND: "60"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    mem_limit: 192m
+
+  notifications:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/notifications/server"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=96
     ports:
       - "3005:3005"
     depends_on:
@@ -201,14 +295,30 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-      sims:
-        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:3005/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 10s
+    mem_limit: 160m
+
+  notifications-worker:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/notifications/worker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
+      NOTIFY_RECEIPT_TIMEOUT_MS: "8000"
+      NOTIFY_SMS_PER_SECOND: "60"
+      NOTIFY_WHATSAPP_PER_SECOND: "60"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      sims:
+        condition: service_healthy
     mem_limit: 192m
 
   runner:

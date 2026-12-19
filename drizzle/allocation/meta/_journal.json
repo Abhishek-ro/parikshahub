@@ -22,6 +22,13 @@
       "when": 1797694415698,
       "tag": "0002_attendance",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797697787148,
+      "tag": "0003_stormy_mister_sinister",
+      "breakpoints": true
     }
   ]
 }

@@ -29,6 +29,13 @@
       "when": 1797679180319,
       "tag": "0003_gifted_oracle",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797697789682,
+      "tag": "0004_charming_polaris",
+      "breakpoints": true
     }
   ]
 }

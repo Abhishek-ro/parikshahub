@@ -956,9 +956,13 @@ async function departmentChecks(): Promise<void> {
   await auditOk('notifications and department pushes', notif('GET', '/admin/audit/notifications', adminToken));
 }
 
+let absentTarget: Applicant | undefined;
+
 async function lateAttendance(): Promise<void> {
   phase('Scenario 15: attendance scanned offline arrives hours late and twice');
-  const seated = applicants.filter((a) => a.roll && a.seat?.centreId).slice(0, 41);
+  const everyone = applicants.filter((a) => a.roll && a.seat?.centreId);
+  absentTarget = [...everyone].reverse().find((a) => a.kind !== 'corrupt' && a.answers);
+  const seated = everyone.filter((a) => a !== absentTarget).slice(0, 41);
   const hubToken = signToken({ sub: 'hub-late', role: 'hub' }, SECRET);
   const scannedAt = new Date(Date.now() - 3.5 * 3600 * 1000).toISOString();
   const good = seated.slice(0, 40).map((a, i) => ({ recordId: `att-${SEED}-${i}`, rollNo: a.roll as string, centreId: a.seat.centreId as string, scannedAt }));
@@ -986,6 +990,53 @@ async function lateAttendance(): Promise<void> {
   await auditOk('attendance', alloc('GET', '/admin/audit/attendance', adminToken));
 }
 
+async function absentSheets(): Promise<void> {
+  phase('Scenario 15: a sheet for a candidate marked absent is held, not scored');
+  const target = absentTarget;
+  if (!target) {
+    check('an applicant is available for the absent check', false, 'none found');
+    return;
+  }
+  const roll = target.roll as string;
+  const hubToken = signToken({ sub: 'hub-absent', role: 'hub' }, SECRET);
+  const before = (await score('GET', '/admin/scans/summary', adminToken)).json as Record<string, number>;
+  const marked = await alloc('POST', '/hubs/hub-absent/attendance', hubToken, {
+    batchId: `absent-${SEED}`,
+    records: [{ recordId: `abs-${SEED}-1`, rollNo: roll, centreId: target.seat.centreId, scannedAt: new Date(Date.now() - 5 * 3600 * 1000).toISOString(), status: 'ABSENT' }],
+  });
+  check('a late attendance sheet marks a candidate absent', marked.status === 200 && marked.json?.recorded === 1, JSON.stringify(marked.json).slice(0, 160));
+  const openFor = async (): Promise<J[]> => {
+    const items = ((await score('GET', '/admin/review?status=OPEN&limit=1000', reviewerToken)).json ?? []) as J[];
+    return items.filter((i) => i.rollNo === roll && i.reason === 'ABSENT_CANDIDATE').sort((x, y) => x.id - y.id);
+  };
+  await waitFor('the already read sheet is held for review', async () => (await openFor()).length === 1, 60000, 500);
+  let summary = (await score('GET', '/admin/scans/summary', adminToken)).json as Record<string, number>;
+  check('the sheet of the absent candidate leaves the scored set', summary.READ === before.READ - 1 && summary.REVIEW === before.REVIEW + 1, `${summary.READ} read, ${summary.REVIEW} in review`);
+
+  const flipped = [...(target.answers as Mark[])];
+  flipped[0] = flipped[0] === 'A' ? 'B' : 'A';
+  const hub = new HubClient({ baseUrl: URLS.score, hubId: 'hub-absent', token: hubToken });
+  const upload = await hub.uploadBatch(`hub-absent-${SEED}`, [encodeSheet({ roll, answers: flipped })]);
+  check('a second sheet for the same absent candidate is accepted by the hub', upload.sent === 1);
+  await waitFor('the second sheet is held too', async () => (await openFor()).length === 2, 60000, 500);
+  const items = await openFor();
+  summary = (await score('GET', '/admin/scans/summary', adminToken)).json as Record<string, number>;
+  check('the new sheet is flagged, not read and not scored', items.length === 2 && summary.READ === before.READ - 1 && summary.REVIEW === before.REVIEW + 2, `${summary.READ} read, ${summary.REVIEW} in review`);
+  const attendanceSummary = await alloc('GET', '/admin/attendance/summary', adminToken);
+  check('the attendance summary shows the candidate as marked absent', attendanceSummary.status === 200 && attendanceSummary.json?.markedAbsent >= 1, `${attendanceSummary.json?.markedAbsent} marked absent`);
+
+  const [original, extra] = items as [J, J];
+  const rejected = await score('POST', `/admin/review/${extra.id}/reject`, reviewerToken, { reason: 'extra sheet for a candidate marked absent' });
+  const released = await score('POST', `/admin/review/${original.id}/release`, reviewerToken, { note: 'invigilator confirmed the candidate sat the paper' });
+  check('a reviewer rejects the extra sheet and releases the original', rejected.status === 200 && released.status === 200, `${rejected.status} and ${released.status}`);
+  await waitFor('nothing is left in review', async () => {
+    summary = (await score('GET', '/admin/scans/summary', adminToken)).json as Record<string, number>;
+    return summary.REVIEW === before.REVIEW;
+  }, 60000, 500);
+  check('the released sheet is read again and the extra one is rejected', summary.READ === before.READ && summary.REJECTED === before.REJECTED + 1, `${summary.READ} read, ${summary.REJECTED} rejected`);
+  await auditOk('scans', score('GET', '/admin/audit/scans', adminToken));
+}
+
 async function main(): Promise<void> {
   const started = Date.now();
   console.log('ParikshaHub scenario runner');
@@ -999,6 +1050,7 @@ async function main(): Promise<void> {
   await objectionsAndRefunds();
   await laterChecks();
   await lateAttendance();
+  await absentSheets();
   await departmentChecks();
   await notificationChecks();
   phase('Final audits');

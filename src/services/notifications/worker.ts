@@ -1,5 +1,6 @@
 import { OffsetClock } from '../../common/clock.js';
 import { createPool } from '../../common/db.js';
+import { instanceId } from '../../common/instance.js';
 import { createLogger } from '../../common/logger.js';
 import { startRelay } from '../../common/outbox.js';
 import { createRedis } from '../../common/redis.js';
@@ -23,7 +24,7 @@ startConsumer({
   redis,
   stream: streamName('registration'),
   group: 'notifications',
-  consumer: `notifications-${process.pid}`,
+  consumer: `notifications-${instanceId}`,
   logger,
   versions: currentVersions(['ApplicationCompleted', 'RefundIssued']),
   handler: async (event) => {
@@ -35,7 +36,7 @@ startConsumer({
   redis,
   stream: streamName('allocation'),
   group: 'notifications',
-  consumer: `notifications-${process.pid}`,
+  consumer: `notifications-${instanceId}`,
   logger,
   versions: currentVersions(['AdmitCardIssued']),
   handler: async (event) => {
@@ -47,7 +48,7 @@ startConsumer({
   redis,
   stream: streamName('results'),
   group: 'notifications',
-  consumer: `notifications-${process.pid}`,
+  consumer: `notifications-${instanceId}`,
   logger,
   versions: currentVersions(['ResultsPublished']),
   handler: async (event) => {
