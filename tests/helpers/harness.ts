@@ -10,6 +10,7 @@ import { loadConfig, type RegistrationConfig } from '../../src/services/registra
 import { httpGatewayClient } from '../../src/services/registration/gateway.js';
 import { createRegistration } from '../../src/services/registration/index.js';
 import type { PaymentService } from '../../src/services/registration/payments.js';
+import type { RefundService } from '../../src/services/registration/refunds.js';
 import { testDbUrl } from '../setup/env.js';
 
 export interface ApiResult<T = any> {
@@ -21,6 +22,7 @@ export interface Harness {
   pool: Pool;
   config: RegistrationConfig;
   payments: PaymentService;
+  refunds: RefundService;
   regUrl: string;
   gwUrl: string;
   secret: string;
@@ -63,7 +65,7 @@ export async function startHarness(overrides: Partial<RegistrationConfig> = {}):
   const pool = createPool(testDbUrl(), 20);
   const logger = createLogger('test');
   const gateway = httpGatewayClient(gwUrl, config.gatewayTimeoutMs);
-  const { app, payments } = createRegistration({ pool, clock, gateway, config, logger });
+  const { app, payments, refunds } = createRegistration({ pool, clock, gateway, config, logger });
   const regServer = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => regServer.once('listening', () => resolve()));
   const regPort = (regServer.address() as AddressInfo).port;
@@ -99,6 +101,7 @@ export async function startHarness(overrides: Partial<RegistrationConfig> = {}):
     pool,
     config,
     payments,
+    refunds,
     regUrl,
     gwUrl,
     secret,
@@ -107,7 +110,7 @@ export async function startHarness(overrides: Partial<RegistrationConfig> = {}):
     },
     async resetState() {
       offsetMs = 0;
-      await pool.query('TRUNCATE gateway_events, payments, applicants, outbox, inbox CASCADE');
+      await pool.query('TRUNCATE gateway_events, refunds, objections, payments, applicants, outbox, inbox CASCADE');
       await request(gwUrl, 'POST', '/control/reset');
     },
     api: (method, path, opts = {}) => request(regUrl, method, path, opts.token, opts.body),

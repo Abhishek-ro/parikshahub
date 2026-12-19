@@ -8,6 +8,7 @@ export interface RegistrationConfig {
   gatewayTimeoutMs: number;
   publicBaseUrl: string;
   feePaise: number;
+  objectionFeePaise: number;
   notFoundGraceMs: number;
   sweepMinAgeMs: number;
   sweepEveryMs: number;
@@ -22,6 +23,7 @@ export function loadConfig(): RegistrationConfig {
     gatewayTimeoutMs: envInt('GATEWAY_TIMEOUT_MS', 3000),
     publicBaseUrl: env('REGISTRATION_PUBLIC_URL', 'http://localhost:3001'),
     feePaise: envInt('EXAM_FEE_PAISE', 50000),
+    objectionFeePaise: envInt('OBJECTION_FEE_PAISE', 10000),
     notFoundGraceMs: envInt('NOT_FOUND_GRACE_MS', 10 * 60 * 1000),
     sweepMinAgeMs: envInt('SWEEP_MIN_AGE_MS', 10 * 1000),
     sweepEveryMs: envInt('SWEEP_EVERY_MS', 5 * 1000),

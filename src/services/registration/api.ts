@@ -4,8 +4,9 @@ import { createApp, errorHandler, HttpError } from '../../common/http.js';
 import { registerApplicant, registerSchema } from './applicants.js';
 import { feeAudit } from './audit.js';
 import type { PaymentDeps, PaymentService } from './payments.js';
+import type { RefundService } from './refunds.js';
 
-export function buildApi(deps: PaymentDeps, payments: PaymentService) {
+export function buildApi(deps: PaymentDeps, payments: PaymentService, refunds: RefundService) {
   const app = createApp('registration');
   const auth = authenticate(deps.config.jwtSecret);
 
@@ -42,6 +43,37 @@ export function buildApi(deps: PaymentDeps, payments: PaymentService) {
       res.json(await payments.getFeePayment(String(req.params.id)));
     },
   );
+
+  app.post('/objections/:objectionId/fee-payment', auth, requireRole('candidate'), async (req, res) => {
+    const objectionId = z.uuid().parse(req.params.objectionId);
+    const view = await payments.startObjectionFeePayment(req.auth?.sub ?? '', objectionId);
+    res.status(view.status === 'PENDING' ? 202 : 200).json(view);
+  });
+
+  app.get(
+    '/objections/:objectionId/fee-payment',
+    auth,
+    requireRole('candidate', 'admin', 'ops'),
+    async (req, res) => {
+      const objectionId = z.uuid().parse(req.params.objectionId);
+      const owner = req.auth?.role === 'candidate' ? (req.auth.sub ?? '') : null;
+      res.json(await payments.getObjectionFeePayment(objectionId, owner));
+    },
+  );
+
+  app.get('/applicants/:id/refunds', auth, requireSelfOrRole('id', 'admin', 'ops'), async (req, res) => {
+    res.json(await refunds.listForApplicant(z.uuid().parse(req.params.id)));
+  });
+
+  app.get('/admin/refunds', auth, requireRole('admin', 'ops'), async (req, res) => {
+    const status = z.enum(['PENDING', 'SUCCEEDED', 'FAILED']).optional().parse(req.query.status);
+    const limit = z.coerce.number().int().min(1).max(1000).default(100).parse(req.query.limit);
+    res.json(await refunds.list(status ?? null, limit));
+  });
+
+  app.get('/admin/audit/refunds', auth, requireRole('admin', 'ops'), async (_req, res) => {
+    res.json(await refunds.audit());
+  });
 
   app.post('/gateway/callback', async (req, res) => {
     const result = await payments.handleCallback(req.rawBody, req.header('x-gateway-signature'));

@@ -112,6 +112,76 @@ export class PaymentService {
     return toView(outcome.payment);
   }
 
+  async startObjectionFeePayment(applicantId: string, objectionId: string): Promise<PaymentView> {
+    const { pool, clock, config } = this.deps;
+    const outcome = await tx(pool, async (client) => {
+      const found = await client.query<{ id: string; status: string }>(
+        `SELECT id, status FROM objections WHERE id = $1 AND applicant_id = $2 FOR UPDATE`,
+        [objectionId, applicantId],
+      );
+      const objection = found.rows[0];
+      if (!objection) {
+        throw new HttpError(404, 'objection not found', 'not_found');
+      }
+      const live = await client.query<PaymentRow>(
+        `SELECT * FROM payments
+         WHERE objection_id = $1 AND purpose = 'OBJECTION_FEE'
+           AND status IN ('PENDING', 'SUCCEEDED', 'DISPUTED')`,
+        [objectionId],
+      );
+      const existing = live.rows[0];
+      if (existing) {
+        return existing;
+      }
+      if (objection.status !== 'RAISED') {
+        throw new HttpError(409, 'this objection has already been decided', 'objection_closed');
+      }
+      const attempts = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM payments WHERE objection_id = $1 AND purpose = 'OBJECTION_FEE'`,
+        [objectionId],
+      );
+      const attempt = (attempts.rows[0]?.n ?? 0) + 1;
+      const now = clock.now();
+      const inserted = await client.query<PaymentRow>(
+        `INSERT INTO payments
+           (id, applicant_id, purpose, objection_id, amount_paise, status, idempotency_key, created_at, updated_at)
+         VALUES ($1, $2, 'OBJECTION_FEE', $3, $4, 'PENDING', $5, $6, $6)
+         RETURNING *`,
+        [
+          randomUUID(),
+          applicantId,
+          objectionId,
+          config.objectionFeePaise,
+          `objection-fee:${objectionId}:${attempt}`,
+          now,
+        ],
+      );
+      const payment = inserted.rows[0];
+      if (!payment) {
+        throw new Error('payment insert returned nothing');
+      }
+      return payment;
+    });
+    if (outcome.status === 'PENDING' && !outcome.gateway_ref) {
+      return toView(await this.createAtGateway(outcome));
+    }
+    return toView(outcome);
+  }
+
+  async getObjectionFeePayment(objectionId: string, applicantId: string | null): Promise<PaymentView> {
+    const result = await this.deps.pool.query<PaymentRow>(
+      `SELECT * FROM payments
+       WHERE objection_id = $1 AND purpose = 'OBJECTION_FEE' AND ($2::uuid IS NULL OR applicant_id = $2)
+       ORDER BY created_at DESC LIMIT 1`,
+      [objectionId, applicantId],
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new HttpError(404, 'no fee payment for this objection yet', 'not_found');
+    }
+    return toView(row);
+  }
+
   private async createAtGateway(payment: PaymentRow): Promise<PaymentRow> {
     const { pool, clock, gateway, config, logger } = this.deps;
     try {

@@ -5,6 +5,7 @@ import { createApp, errorHandler, HttpError } from '../../common/http.js';
 import type { Logger } from '../../common/logger.js';
 import type { ScoringConfig } from './config.js';
 import { initialKeySchema, revisionSchema, type MarkService } from './marking.js';
+import { raiseSchema, rulingSchema, type ObjectionService } from './objections.js';
 import { manualReadingSchema, type ScanService } from './scan.js';
 
 const refSchema = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/);
@@ -27,7 +28,12 @@ function hubAccess(req: Request, res: Response, next: NextFunction): void {
   res.status(403).json({ error: 'forbidden' });
 }
 
-export function buildApi(deps: { config: ScoringConfig; logger: Logger }, scan: ScanService, marks: MarkService) {
+export function buildApi(
+  deps: { config: ScoringConfig; logger: Logger },
+  scan: ScanService,
+  marks: MarkService,
+  objections: ObjectionService,
+) {
   const app = createApp('scoring');
   const auth = authenticate(deps.config.jwtSecret);
 
@@ -123,6 +129,36 @@ export function buildApi(deps: { config: ScoringConfig; logger: Logger }, scan: 
   app.post('/admin/sheets/:id/reject', auth, requireRole('admin', 'reviewer'), async (req, res) => {
     const input = z.object({ reason: z.string().min(3).max(500) }).parse(req.body);
     res.json(await marks.rejectSheet(z.uuid().parse(req.params.id), req.auth?.sub ?? 'unknown', input.reason));
+  });
+
+  app.post('/objections', auth, requireRole('candidate'), async (req, res) => {
+    const input = raiseSchema.parse(req.body);
+    const { created, objection } = await objections.raise(req.auth?.sub ?? '', input);
+    res.status(created ? 201 : 200).json(objection);
+  });
+
+  app.get('/objections/mine', auth, requireRole('candidate'), async (req, res) => {
+    res.json(await objections.listForApplicant(req.auth?.sub ?? ''));
+  });
+
+  app.get('/admin/objections', auth, requireRole('reviewer', 'admin', 'ops'), async (req, res) => {
+    const status = z.enum(['AWAITING_FEE', 'PAID', 'UPHELD', 'REJECTED']).optional().parse(req.query.status);
+    const limit = z.coerce.number().int().min(1).max(1000).default(100).parse(req.query.limit);
+    res.json(await objections.list(status ?? null, limit));
+  });
+
+  app.post('/admin/objections/:id/ruling', auth, requireRole('reviewer', 'admin'), async (req, res) => {
+    const input = rulingSchema.parse(req.body);
+    const { objection, replay } = await objections.rule(
+      req.auth?.sub ?? 'unknown',
+      z.uuid().parse(req.params.id),
+      input,
+    );
+    res.status(replay ? 200 : 201).json({ ...objection, replay });
+  });
+
+  app.get('/admin/audit/objections', auth, requireRole('admin', 'ops'), async (_req, res) => {
+    res.json(await objections.audit());
   });
 
   app.get('/admin/audit/scoring', auth, requireRole('admin', 'ops'), async (_req, res) => {

@@ -7,6 +7,7 @@ import { dbUrl, redisUrl, streamName } from '../../common/services.js';
 import { startConsumer } from '../../common/streams.js';
 import { createObjectStore } from '../../common/objectStore.js';
 import { loadScanConfig } from './config.js';
+import { ObjectionService } from './objections.js';
 import { createScanQueue, ScanService } from './scan.js';
 
 const logger = createLogger('scoring-worker');
@@ -18,6 +19,7 @@ const store = createObjectStore();
 const scanConfig = loadScanConfig();
 const queue = createScanQueue(scanConfig);
 const scan = new ScanService({ pool, clock, logger, store, config: scanConfig, queue });
+const objections = new ObjectionService({ pool, clock, logger });
 
 startRelay({
   pool,
@@ -35,6 +37,17 @@ startConsumer({
   logger,
   handler: async (event) => {
     await scan.handleAllocationEvent(event);
+  },
+});
+
+startConsumer({
+  redis,
+  stream: streamName('registration'),
+  group: 'scoring',
+  consumer: `scoring-${process.pid}`,
+  logger,
+  handler: async (event) => {
+    await objections.handleRegistrationEvent(event);
   },
 });
 

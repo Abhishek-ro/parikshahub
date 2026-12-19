@@ -9,6 +9,8 @@ export interface GatewayFaults {
   lateCallbackCopies: number;
   dropCallbacks: boolean;
   queryMode: 'truth' | 'pending' | 'failed' | 'unavailable';
+  holdRefundMs: number;
+  refundMode: 'instant' | 'pending' | 'reject';
 }
 
 type GatewayStatus = 'PENDING' | 'SUCCEEDED' | 'FAILED';
@@ -23,6 +25,15 @@ interface GatewayPayment {
   callbackUrl: string;
 }
 
+interface GatewayRefund {
+  gatewayRef: string;
+  reference: string;
+  paymentReference: string;
+  idempotencyKey: string;
+  amountPaise: number;
+  status: GatewayStatus;
+}
+
 interface QueuedCallback {
   url: string;
   body: string;
@@ -35,6 +46,8 @@ function defaultFaults(): GatewayFaults {
     lateCallbackCopies: 0,
     dropCallbacks: false,
     queryMode: 'truth',
+    holdRefundMs: 0,
+    refundMode: 'instant',
   };
 }
 
@@ -42,6 +55,8 @@ export function createGatewaySim(secret: string) {
   const byReference = new Map<string, GatewayPayment>();
   const byKey = new Map<string, GatewayPayment>();
   let faults = defaultFaults();
+  const refundsByKey = new Map<string, GatewayRefund>();
+  const refundsByReference = new Map<string, GatewayRefund>();
   let late: QueuedCallback[] = [];
 
   async function deliver(url: string, body: string): Promise<number | string> {
@@ -107,6 +122,71 @@ export function createGatewaySim(secret: string) {
     res.json({ gatewayRef: payment.gatewayRef, status, customerRef: payment.customerRef });
   });
 
+  app.post('/refunds', async (req, res) => {
+    const { idempotencyKey, reference, paymentReference, amountPaise } = req.body as {
+      idempotencyKey: string;
+      reference: string;
+      paymentReference: string;
+      amountPaise: number;
+    };
+    let refund = refundsByKey.get(idempotencyKey);
+    if (!refund) {
+      const payment = byReference.get(paymentReference);
+      if (!payment || payment.status !== 'SUCCEEDED') {
+        res.status(404).json({ error: 'no succeeded payment with that reference' });
+        return;
+      }
+      if (faults.refundMode === 'reject') {
+        res.status(422).json({ error: 'refunds are switched off' });
+        return;
+      }
+      let already = 0;
+      for (const other of refundsByKey.values()) {
+        if (other.paymentReference === paymentReference && other.status !== 'FAILED') {
+          already += other.amountPaise;
+        }
+      }
+      if (already + amountPaise > payment.amountPaise) {
+        res.status(422).json({ error: 'payment is already refunded' });
+        return;
+      }
+      refund = {
+        gatewayRef: `rf_${randomUUID()}`,
+        reference,
+        paymentReference,
+        idempotencyKey,
+        amountPaise,
+        status: faults.refundMode === 'pending' ? 'PENDING' : 'SUCCEEDED',
+      };
+      refundsByKey.set(idempotencyKey, refund);
+      refundsByReference.set(reference, refund);
+    }
+    if (faults.holdRefundMs > 0) {
+      await sleep(faults.holdRefundMs);
+    }
+    res.status(201).json({ gatewayRef: refund.gatewayRef, status: refund.status });
+  });
+
+  app.get('/refunds/by-reference/:reference', (req, res) => {
+    const refund = refundsByReference.get(req.params.reference);
+    if (!refund) {
+      res.status(404).json({ error: 'not found' });
+      return;
+    }
+    res.json({ gatewayRef: refund.gatewayRef, status: refund.status });
+  });
+
+  app.post('/control/settle-refunds', (_req, res) => {
+    let settled = 0;
+    for (const refund of refundsByKey.values()) {
+      if (refund.status === 'PENDING') {
+        refund.status = 'SUCCEEDED';
+        settled += 1;
+      }
+    }
+    res.json({ settled });
+  });
+
   app.post('/control/pay/:reference', async (req, res) => {
     const payment = byReference.get(req.params.reference);
     if (!payment) {
@@ -152,6 +232,8 @@ export function createGatewaySim(secret: string) {
   app.post('/control/reset', (_req, res) => {
     byReference.clear();
     byKey.clear();
+    refundsByKey.clear();
+    refundsByReference.clear();
     late = [];
     faults = defaultFaults();
     res.json({ ok: true });
@@ -166,7 +248,16 @@ export function createGatewaySim(secret: string) {
         charges[payment.customerRef] = (charges[payment.customerRef] ?? 0) + 1;
       }
     }
-    res.json({ charges, created, total: byReference.size });
+    const refunds: Record<string, number> = {};
+    const refundedPaise: Record<string, number> = {};
+    for (const refund of refundsByKey.values()) {
+      if (refund.status !== 'FAILED') {
+        refunds[refund.paymentReference] = (refunds[refund.paymentReference] ?? 0) + 1;
+        refundedPaise[refund.paymentReference] =
+          (refundedPaise[refund.paymentReference] ?? 0) + refund.amountPaise;
+      }
+    }
+    res.json({ charges, created, total: byReference.size, refunds, refundedPaise, refundTotal: refundsByKey.size });
   });
 
   return {

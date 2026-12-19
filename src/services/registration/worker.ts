@@ -4,10 +4,12 @@ import { createLogger } from '../../common/logger.js';
 import { startRelay } from '../../common/outbox.js';
 import { createRedis } from '../../common/redis.js';
 import { dbUrl, redisUrl, streamName } from '../../common/services.js';
+import { startConsumer } from '../../common/streams.js';
 import { sleep } from '../../common/util.js';
 import { loadConfig } from './config.js';
 import { httpGatewayClient } from './gateway.js';
 import { PaymentService } from './payments.js';
+import { RefundService } from './refunds.js';
 
 const logger = createLogger('registration-worker');
 const config = loadConfig();
@@ -17,7 +19,9 @@ const clock = new OffsetClock(redis);
 await clock.start();
 
 const gateway = httpGatewayClient(config.gatewayUrl, config.gatewayTimeoutMs);
-const payments = new PaymentService({ pool, clock, gateway, config, logger });
+const deps = { pool, clock, gateway, config, logger };
+const payments = new PaymentService(deps);
+const refunds = new RefundService(deps);
 
 startRelay({
   pool,
@@ -28,11 +32,27 @@ startRelay({
 });
 logger.info('outbox relay started');
 
+startConsumer({
+  redis,
+  stream: streamName('scoring'),
+  group: 'registration',
+  consumer: `registration-${process.pid}`,
+  logger,
+  handler: async (event) => {
+    await refunds.handleScoringEvent(event);
+  },
+});
+
 while (true) {
   try {
     await payments.sweepOnce();
   } catch (err) {
     logger.error({ err }, 'payment sweep failed');
+  }
+  try {
+    await refunds.sweepOnce();
+  } catch (err) {
+    logger.error({ err }, 'refund sweep failed');
   }
   await sleep(config.sweepEveryMs);
 }

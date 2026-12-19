@@ -268,3 +268,38 @@ export const normalisedScores = pgTable(
     index('normalised_scores_roll_idx').on(t.rollNo),
   ],
 );
+
+export const objections = pgTable(
+  'objections',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    applicantId: uuid('applicant_id').notNull(),
+    rollNo: text('roll_no').notNull(),
+    shift: integer('shift').notNull(),
+    questionNo: integer('question_no').notNull(),
+    claimedAnswer: text('claimed_answer'),
+    reason: text('reason').notNull(),
+    status: text('status').notNull().default('AWAITING_FEE'),
+    feePaymentId: uuid('fee_payment_id'),
+    feePaise: integer('fee_paise'),
+    keyVersion: integer('key_version').references(() => keyVersions.version),
+    raisedAt: timestamp('raised_at', { withTimezone: true }).notNull().defaultNow(),
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+    ruledAt: timestamp('ruled_at', { withTimezone: true }),
+    ruledBy: text('ruled_by'),
+    rulingNote: text('ruling_note'),
+  },
+  (t) => [
+    unique('objections_one_per_question').on(t.rollNo, t.questionNo),
+    index('objections_applicant_idx').on(t.applicantId),
+    index('objections_status_idx').on(t.status, t.raisedAt),
+    check('objections_status', sql`${t.status} in ('AWAITING_FEE', 'PAID', 'UPHELD', 'REJECTED')`),
+    check('objections_fee_recorded', sql`${t.status} = 'AWAITING_FEE' or ${t.feePaymentId} is not null`),
+    check(
+      'objections_ruling_recorded',
+      sql`${t.status} not in ('UPHELD', 'REJECTED') or (${t.ruledAt} is not null and ${t.ruledBy} is not null)`,
+    ),
+    check('objections_key_only_when_upheld', sql`${t.keyVersion} is null or ${t.status} = 'UPHELD'`),
+    check('objections_answer', sql`${t.claimedAnswer} is null or ${t.claimedAnswer} in ('A', 'B', 'C', 'D')`),
+  ],
+);

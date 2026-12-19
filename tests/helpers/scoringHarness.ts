@@ -15,6 +15,7 @@ import {
 } from '../../src/services/scoring/config.js';
 import { createScoring } from '../../src/services/scoring/index.js';
 import type { MarkService } from '../../src/services/scoring/marking.js';
+import type { ObjectionService } from '../../src/services/scoring/objections.js';
 import { createScanQueue, type ScanService } from '../../src/services/scoring/scan.js';
 import { HubClient } from '../../src/simulators/hub.js';
 import { scoringTestDbUrl } from '../setup/env.js';
@@ -28,6 +29,7 @@ export interface ScoringHarness {
   pool: Pool;
   scan: ScanService;
   marks: MarkService;
+  objections: ObjectionService;
   scanConfig: ScanConfig;
   markConfig: MarkConfig;
   store: ObjectStore;
@@ -39,7 +41,7 @@ export interface ScoringHarness {
   tokenFor(sub: string, role: Role): string;
   adminToken(): string;
   hub(hubId: string): HubClient;
-  addCandidate(rollNo: string, shift: number, version?: number): Promise<void>;
+  addCandidate(rollNo: string, shift: number, version?: number, applicantId?: string): Promise<string>;
   events(type: string): Promise<{ aggregate_id: string; payload: any }[]>;
   clearQueue(): Promise<void>;
   close(): Promise<void>;
@@ -78,7 +80,7 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
   const pool = createPool(scoringTestDbUrl(), 20);
   const clock: Clock = { now: () => new Date() };
   const logger = createLogger('test');
-  const { app, scan, marks } = createScoring({
+  const { app, scan, marks, objections } = createScoring({
     pool,
     clock,
     logger,
@@ -115,6 +117,7 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
     pool,
     scan,
     marks,
+    objections,
     scanConfig,
     markConfig,
     store: options.store,
@@ -123,7 +126,7 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
     jwtSecret: config.jwtSecret,
     async resetState() {
       await pool.query(
-        'TRUNCATE normalised_scores, shift_stats, normalisation_versions, revision_runs, score_failures, score_changes, scores, answer_keys, key_shifts, key_versions, review_items, sheet_duplicates, sheets, scan_batches, candidates, outbox, inbox CASCADE',
+        'TRUNCATE objections, normalised_scores, shift_stats, normalisation_versions, revision_runs, score_failures, score_changes, scores, answer_keys, key_shifts, key_versions, review_items, sheet_duplicates, sheets, scan_batches, candidates, outbox, inbox CASCADE',
       );
     },
     api: (method, path, opts = {}) => request(method, path, opts.token, opts.body),
@@ -131,8 +134,7 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
     adminToken: () => signToken({ sub: 'admin-1', role: 'admin' }, config.jwtSecret),
     hub: (hubId) =>
       new HubClient({ baseUrl: url, hubId, token: signToken({ sub: hubId, role: 'hub' }, config.jwtSecret) }),
-    async addCandidate(rollNo, shift, version = 1) {
-      const applicantId = randomUUID();
+    async addCandidate(rollNo, shift, version = 1, applicantId = randomUUID()) {
       await scan.handleAllocationEvent(
         buildEnvelope(
           'allocation',
@@ -144,6 +146,7 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
           new Date(),
         ),
       );
+      return applicantId;
     },
     async events(type) {
       const res = await pool.query(`SELECT aggregate_id, payload FROM outbox WHERE type = $1 ORDER BY id`, [type]);

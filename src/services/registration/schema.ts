@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   boolean,
+  check,
   date,
   integer,
   jsonb,
@@ -63,3 +64,39 @@ export const gatewayEvents = pgTable('gateway_events', {
   payload: jsonb('payload').notNull(),
   receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const objections = pgTable(
+  'objections',
+  {
+    id: text('id').primaryKey(),
+    applicantId: uuid('applicant_id').notNull(),
+    status: text('status').notNull().default('RAISED'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [check('objections_status', sql`${t.status} in ('RAISED', 'UPHELD', 'REJECTED')`)],
+);
+
+export const refunds = pgTable(
+  'refunds',
+  {
+    id: uuid('id').primaryKey(),
+    objectionId: text('objection_id').notNull().unique(),
+    paymentId: uuid('payment_id')
+      .notNull()
+      .unique()
+      .references(() => payments.id),
+    applicantId: uuid('applicant_id').notNull(),
+    amountPaise: integer('amount_paise').notNull(),
+    status: text('status').notNull().default('PENDING'),
+    gatewayRef: text('gateway_ref'),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  },
+  (t) => [
+    check('refunds_status', sql`${t.status} in ('PENDING', 'SUCCEEDED', 'FAILED')`),
+    check('refunds_amount', sql`${t.amountPaise} > 0`),
+  ],
+);
