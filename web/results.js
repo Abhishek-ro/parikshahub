@@ -4,7 +4,7 @@ PH.heading('Public');
 
 PH.card({
   title: '1. Look up a result',
-  note: 'No token. Roll number and date of birth. Before the publish minute, or with a wrong date of birth, the answer is the same 404.',
+  note: 'No token. Roll number and date of birth. A wrong date of birth and an unknown roll number give the same 404. Before the publish minute the 404 is a different one. After 10 wrong tries for one roll number you get a 429 for a while.',
   fields: [
     { name: 'roll', label: 'Roll number', placeholder: 'PH26 and 7 digits' },
     { name: 'dob', label: 'Date of birth', type: 'date' },

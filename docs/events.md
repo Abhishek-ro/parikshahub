@@ -31,7 +31,7 @@ Every event, every service:
 }
 ```
 
-`occurredAt` comes from the injected clock. `traceId` is the trace of the request or job that caused it, so one trace can be followed through logs across services. All events are version 1 today.
+`occurredAt` comes from the injected clock. `traceId` is the trace of the request or job that caused it, so one trace can be followed through logs across services. All events are version 1 today. Each consumer knows which version of each type it understands, see the versions section below.
 
 ## Streams and consumers
 
@@ -96,6 +96,20 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | `ResultsStaged` | revision | revision, normalisationVersion, candidates, publishAt, reason | None |
 | `ResultsPublished` | revision | revision, normalisationVersion, candidates, publishAt | None. Written once, by whichever announcer loop updates `announced_at` first. |
 
+## Versions
+
+Every consumer lists the event types it reads and the version it understands (`currentVersions` in `src/common/versions.ts`). The check runs after the envelope is read and before the handler.
+
+| Event is | What happens |
+|---|---|
+| The same version the consumer knows, or a type the consumer does not list | Goes to the handler as it is. |
+| Newer than the consumer knows | Parked. The raw message is copied to `parked.<group>` and acknowledged in the source stream, in one transaction, so the stream keeps moving and nothing is lost. The handler never sees it. |
+| Older than the consumer knows | Upgraded one step at a time by the upcasters registered for that type (v1 to v2, v2 to v3 ...). The handler gets the current version. If a step has no upcaster, or an upcaster throws, the message goes to `dlq.<group>` with the reason. |
+
+Today every event is version 1 and no upcasters are registered, so in practice only the parking path can happen. The upcasting path is tested with a made up v1 to v2 change (`tests/common/versions.test.ts`), not with a real one.
+
+After the new consumer is deployed, `npm run parked -- list [group]` shows what is parked and `npm run parked -- replay [group]` puts the messages back at the end of the source stream. The inbox makes a second delivery harmless, but replayed events arrive after everything that came in meanwhile, so the order is not kept. If the new consumer also cannot read them, they are parked again.
+
 ## What can go wrong and what happens
 
 | Situation | Result |
@@ -105,4 +119,6 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | A consumer is down for an hour | Events wait in the stream. It catches up. Nothing is lost while the stream is not trimmed. |
 | A handler keeps failing | Stays pending, retried, then goes to `dlq.<group>` after 5 deliveries. |
 | Event arrives before the thing it refers to | Handler throws, retry later succeeds. |
-| An event with a new shape | Not handled. The `version` field is there, but there are no upcasters and no parking of unknown versions. A payload that does not match the consumer's schema is retried, then dead lettered. |
+| An event with a newer version than a consumer knows | Parked in `parked.<group>` until the consumer is upgraded, then replayed. See versions above. |
+| An older event with no upcaster | Dead lettered with the reason `no upcaster from version N of <type>`. |
+| A payload that does not match the schema of its own version | Retried, then dead lettered. |

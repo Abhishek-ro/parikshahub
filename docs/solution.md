@@ -18,7 +18,7 @@ Four services, one simulator, one scenario runner.
 | scripts/scenarios.ts | drives the running system over HTTP, injects faults, checks every audit |
 | web | plain pages, one per role (candidate, hub, reviewer, admin, results), started with `npm run web`. Each box sends one request to a real API and shows the raw answer. No login, you paste a token. |
 
-Not built: the notifications service (SMS, WhatsApp, department delivery), late offline attendance, event upcasters, a merit list rebuild command. Section 6 has all of it.
+Not built: the notifications service (SMS, WhatsApp, department delivery) and late offline attendance. Sections 5 and 9 have all of it.
 
 ## 2. How it fits together
 
@@ -78,7 +78,7 @@ Not built: the notifications service (SMS, WhatsApp, department delivery), late 
 | A published result never changes. A correction is a new numbered revision with a reason. | Triggers refuse changes to `results`, `staged_scores`, `norm_versions`. | results.test.ts. |
 | Nothing is visible before the publish minute, and everything is visible at it. | Lookup asks the clock. No cache, no job. | results tests, runner (two seconds before and one second after), random test. |
 | One refund per upheld objection, for the exact fee, never for a rejected one. | Unique objection id and unique payment id on `refunds`. Refund id is the gateway idempotency key. | refunds.test.ts, runner checks the gateway ledger, random test. |
-| A candidate only sees their own data. A wrong date of birth or unknown roll number leaks nothing. | Role checks on every route. Fixed 404 text on the lookup. | access control tests in allocation and registration. |
+| A candidate only sees their own data. A wrong date of birth or unknown roll number leaks nothing. | Role checks on every route. A wrong date and an unknown roll number give the identical 404. Ten wrong tries lock that roll number for 15 minutes. | access control tests in allocation and registration, tests/results/ratelimit.test.ts. |
 
 ## 5. Scenarios
 
@@ -102,8 +102,8 @@ Not built: the notifications service (SMS, WhatsApp, department delivery), late 
 | 14 | Corrected revision to departments | Partly. Revisions and the merit list exist. Pushing to departments does not. |
 | 15 | Late offline attendance | Not built. |
 | 16 | Corrupt sheet in the queue | Built. Test and runner. |
-| 17 | Event changes shape | Not built. Events carry a version field but there are no upcasters. |
-| 18 | Rebuild the merit list | Not built. The design allows it, I did not try it. |
+| 17 | Event changes shape | Built. A consumer parks events newer than it knows (`parked.<group>`), upgrades older ones with upcasters, and sends the ones it cannot upgrade to the dead letter stream. `npm run parked` lists and replays. Test with a made up v2, and the runner injects a v2 into the live stream. No real upcaster exists because every event is still v1. Parked events come back after the ones that arrived meanwhile, so order is not kept. |
+| 18 | Rebuild the merit list | Built. `GET /admin/results/revisions/<n>/rebuild` recomputes the ranks from the staged scores and compares every row. `rebuildOf` on staging makes a new revision from the same scores when something differs. Test corrupts rows behind the service on purpose. The runner checks a real published list. Rank only. I did not build a rebuild of the staged scores themselves from the events. |
 
 ## 6. Assumptions I made
 
@@ -125,7 +125,8 @@ All on my own laptop (Windows, 6 GB RAM, Docker limited to about 3 GB). Small sc
 | What | Result |
 |---|---|
 | Scenario runner, Docker stack, 240 applicants, seed 1 | 70 of 70 checks passed in 161 s. 2 requests had to be sent again because Docker Desktop on Windows dropped the connection. |
-| Automated tests | 150 tests in 15 files, about 3 minutes. |
+| Automated tests | 169 tests in 18 files, all passing on my last run, about 3 minutes. |
+| Scenario runner, scratch stack on a Linux VM, 60 applicants, seed 2 | 76 of 76 checks passed in 46 s. This includes the version 2 event, the rebuild check and the lookup lock. I have not run the new checks in your Docker stack yet. |
 | Random sequence test | 8 seeds of 150 random steps each, about 75 s. Checks every invariant at the end of each run. |
 | Result lookup load test, 9 lakh results in the database, one Node process on the host | 35,884 requests, average 326 per second, peak planned 300 then a spike to 600. Valid lookups: median 19 ms, p95 142 ms, p99 206 ms, max 718 ms. No unexpected failures and no wrong answers (every answer was checked for the exact rank and roll number). k6 did not send 215 of the planned requests (0.6%) during the spike, so I do not claim a full 600 per second. k6 and the database ran on the same laptop. |
 | Seeding 9 lakh result rows | 64 s, 223 MB. |
@@ -136,7 +137,7 @@ Things I did not measure: allocation at 9 lakh, admit cards for 9 lakh, scan ing
 
 ## 8. How it would grow to 9 lakh
 
-- Result lookup is one primary key read with no cache. More API replicas behind a balancer is the first step, then a read replica. A cache or CDN helps but only if the clock gate stays correct. A lookup rate limit is needed before real use (see limitations).
+- Result lookup is one primary key read with no cache. More API replicas behind a balancer is the first step, then a read replica. A cache or CDN helps but only if the clock gate stays correct. The wrong-guess limit adds one Redis read per lookup and one more on a wrong date. The load test above ran before it was added, so those numbers do not include it.
 - Registration and allocation APIs are stateless, so they scale out. Writes go to one Postgres. At 9 lakh the payment gateway is the limit, not us.
 - Allocation: the algorithm is in memory. 9 lakh needs more memory than my VM had. The first change would be to run districts separately inside each round.
 - Admit cards: work is already chunks of 500 on a queue. More bulk workers and a bigger object store. The urgent queue stays separate.
@@ -145,9 +146,11 @@ Things I did not measure: allocation at 9 lakh, admit cards for 9 lakh, scan ing
 
 ## 9. Known limitations and bugs I know about
 
-- No notifications service. Candidates are not told anything. Scenarios 13 and 14 (push), 15, 17, 18 are not done.
+- No notifications service. Candidates are not told anything. Scenarios 13, 14 (push) and 15 are not done.
 - A payment I marked FAILED because the gateway never answered within 10 minutes, but which the gateway later created and charged, is only noticed if a callback arrives. The sweeper only re-queries PENDING payments. I have not checked whether the fees audit would show it.
-- No rate limit on result lookup, so someone could try dates of birth for a known roll number.
+- The lookup limit is per roll number only. Anyone who knows a roll number can lock that candidate out for 15 minutes by guessing wrong ten times. There is no per IP limit. That needs a proxy in front, which there is not. If Redis is down the limit is skipped on purpose.
+- Parked events are not replayed in their original order.
+- Rebuild checks the ranks against the staged scores. It does not check the staged scores against the sheets.
 - Auth is signed tokens with one shared dev secret. There is no login service. `npm run token` prints a token for a role. Hub routes need role `hub` and a token whose subject is the hub id.
 - The clock offset is set by writing a Redis key (`clock:offset_ms`), as the runner does. There is no HTTP endpoint for it. BullMQ delays and TTLs use real time.
 - Event versions: every event has a version, but consumers do not upcast. A message that does not match the schema is retried and then goes to `dlq.<group>` after 5 deliveries.
@@ -175,8 +178,9 @@ I broke the code on purpose to see if the tests notice.
 decisions.md was written first. These parts of it did not happen or went another way:
 
 - D13 says the clock offset is set through an admin endpoint. It is a Redis key.
+- D12 says a lookup rate limit is not built, and that a wrong date and a roll number that does not exist share fixed 404s "before the minute" too. Now there is a per roll number limit, and before the minute the 404 has its own code (`not_published`) that says nothing about the candidate.
 - D14 notifications: not built.
-- D15 says a message with a newer version is parked. It is not. See limitations.
+- D15 says a message with a newer version is parked. It is now (scenario 17), but there is no upcaster yet because no event has changed shape.
 - D16 says there is a script that prints one trace. There is not.
 - D17 says demo logins are seeded. They are not. Tokens come from `npm run token`.
 - The scenario plan table in decisions.md section 7 is the old plan. Section 5 above is the real status.

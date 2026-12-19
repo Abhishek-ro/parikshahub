@@ -64,6 +64,8 @@ npm run token -- hub hub-1
 
 Send it as `Authorization: Bearer <token>`. The full route list is in `docs/openapi.yaml`.
 
+If a service gets an event with a version newer than it understands, it parks it instead of failing. Look at them with `npm run parked -- list` and put them back with `npm run parked -- replay <group>` once the new code is running.
+
 ## Tests
 
 The tests need Postgres and Redis on localhost and they share them with the stack, so stop the stack first.
@@ -74,7 +76,7 @@ npm run infra:up
 npm test
 ```
 
-About 150 tests in 15 files, including a random test that fires duplicated, late and reordered events at the system and checks every invariant after each run, and tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
+About 170 tests in 18 files, including a random test that fires duplicated, late and reordered events at the system and checks every invariant after each run, and tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
 
 ## Load test
 
@@ -117,7 +119,7 @@ Run the last two in separate terminals. In PowerShell set the variable first: `$
 
 ## What is not built
 
-Written out in `docs/solution.md` (sections 5 and 9). The main ones: notifications are not built, events are not versioned beyond a field on the envelope, there is no rate limit on the lookup, nothing is deployed, and allocation, admit cards and normalisation were not measured at 9 lakh.
+Written out in `docs/solution.md` (sections 5 and 9). The main ones: notifications and late offline attendance are not built, the lookup limit is per roll number only (no per IP limit), no real event upcaster exists yet, nothing is deployed, and allocation, admit cards and normalisation were not measured at 9 lakh.
 
 ## Assumptions I made without confirmation
 

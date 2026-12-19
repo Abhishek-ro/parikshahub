@@ -625,7 +625,12 @@ paths:
       tags: [results]
       summary: Look up a result by roll number and date of birth (public). Port 3004.
       description: |
-        Same 404 for "not published yet", "wrong date of birth" and "no such roll number".
+        A wrong date of birth and an unknown roll number give the identical 404 (`not_found`).
+        Before the first revision is published the answer is a different 404 (`not_published`),
+        which says nothing about the candidate. After `LOOKUP_MAX_MISSES` (10) wrong tries for one
+        roll number, every lookup for it gets 429 `too_many_tries` with a `Retry-After` header until
+        the window (`LOOKUP_MISS_WINDOW_SECONDS`, 900) is over, even with the right date.
+        Only `not_found` answers count, so refreshing before publication costs nothing.
       security: []
       parameters:
         - name: rollNo
@@ -639,6 +644,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/Ok' }
         '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
   /merit:
     get:
       tags: [results]
@@ -680,14 +686,38 @@ paths:
                   description: ISO time with an offset, in the future.
                 reason: { type: string }
                 normalisationVersion: { type: integer }
+                rebuildOf:
+                  type: integer
+                  minimum: 1
+                  description: |
+                    Stage a new revision from the same (latest) normalisation as this revision, for
+                    when the stored ranks are wrong or the ranking rule changed. Without it a
+                    normalisation that is already staged is refused as `nothing_new`.
       responses:
         '201': { $ref: '#/components/responses/Created' }
+        '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
     get:
       tags: [results]
       summary: All results revisions (admin, ops, department)
       responses:
         '200': { $ref: '#/components/responses/Ok' }
+  /admin/results/revisions/{revision}/rebuild:
+    get:
+      tags: [results]
+      summary: Rebuild one revision's merit list from the staged scores and compare (admin, ops)
+      description: |
+        Read only. Recomputes marks and ranks for the revision's normalisation with the same ranking
+        query used when staging, and compares every row with what is stored. Returns the counts, whether
+        they are identical, and up to 20 differences.
+      parameters:
+        - name: revision
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/Error' }
   /admin/results/candidates/{rollNo}:
     get:
       tags: [results]

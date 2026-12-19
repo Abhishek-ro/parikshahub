@@ -83,6 +83,7 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | `SCORE_BATCH_SIZE` / `SCORE_LANES` | 500 / 2 | scoring batch and parallel loops |
 | `SCORE_RUN_ATTEMPTS` | 5 | tries before a revision run is marked FAILED |
 | `RESULTS_ANNOUNCE_POLL_MS` | 500 | how often the announcer looks for a revision whose time has come |
+| `LOOKUP_MAX_MISSES` / `LOOKUP_MISS_WINDOW_SECONDS` | 10 / 900 | wrong tries allowed per roll number on the public lookup, and how long they are remembered |
 | `ADMIT_CRASH_AFTER`, `SCAN_CRASH_AFTER`, `SCORE_CRASH_AFTER` | 0 (off) | kill the worker after this many items. Only for crash tests. |
 
 ## Watching it
@@ -102,7 +103,7 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | `GET :3003/admin/audit/objections` | rulings without a fee, two ruling events |
 | `GET :3004/admin/audit/results` | published rows agree with the staged scores and ranks |
 
-- **Alerts** (there is no pager, these are events and rows to look at): `SheetQuarantined`, `SheetScoringFailed`, `RevisionRunFailed`, `RefundFailed`, `PaymentDisputed`, and any message in a `dlq.<group>` stream.
+- **Alerts** (there is no pager, these are events and rows to look at): `SheetQuarantined`, `SheetScoringFailed`, `RevisionRunFailed`, `RefundFailed`, `PaymentDisputed`, and any message in a `dlq.<group>` or `parked.<group>` stream.
 - **Dead letters:** `docker compose exec redis redis-cli XRANGE dlq.allocation - +` (same for the other groups).
 
 ## When something breaks
@@ -118,6 +119,9 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | Scoring shows `WAITING_FOR_SHEETS` | `GET :3003/admin/revisions` has the reason in `detail`. Usually a sheet in review, quarantine, or one that could not be scored. |
 | Results staging is refused | The error says which rule: a key run still open, normalisation not current, scores still arriving, publish time in the past. |
 | A published result was wrong | Never edit it. Stage a new revision with a later publish time and a reason. Old revisions stay. |
+| A `parked.<group>` stream has messages | A consumer met an event version newer than it understands. Nothing is lost. Deploy the consumer that knows the new version, then `npm run parked -- list` and `npm run parked -- replay <group>`. Replayed events arrive after the ones that came in meanwhile. |
+| A merit list looks wrong | `GET :3004/admin/results/revisions/<n>/rebuild` (admin or ops) recomputes ranks from the staged scores and lists up to 20 rows that differ from what is stored. If something differs, stage a new revision from the same scores with `rebuildOf: <n>` in the body, a reason and a later publish time. The old revision stays. |
+| A candidate is locked out of the lookup | They got 10 wrong tries. It clears by itself after 15 minutes. To clear it now: `docker compose exec redis redis-cli DEL lookup-miss:<rollNo>`. |
 | Dead letter stream has messages | Read them, fix the cause, then re-add the message to the source stream by hand. There is no tool for this. |
 | Tests or runner fail because of leftover data | `npm run stack:reset`. |
 
@@ -142,8 +146,10 @@ Set it back to 0 afterwards. The scenario runner does this itself and resets it 
 - All secrets in the repo are fake dev values.
 - Gateway callbacks are checked by signature on the raw body.
 - Every route checks a role. A candidate token only opens that candidate's own data.
-- The public lookup returns the same 404 for "not published yet", "wrong date of birth" and "no such roll number".
-- Not done: rate limit on the lookup, token expiry beyond 24 hours (7 days with `npm run token`), real login, TLS.
+- The public lookup gives the identical 404 (`not_found`) for a wrong date of birth and for a roll number that does not exist. Before anything is published it gives a different 404 (`not_published`) that says nothing about the candidate.
+- Wrong tries on the lookup are counted per roll number in Redis (`lookup-miss:<rollNo>`). Only `not_found` answers count. At the limit the lookup answers 429 with `Retry-After`, even for the right date. If Redis does not answer, the lookup is let through and a warning is logged, because a Redis outage should not stop candidates seeing their result.
+- The cost of that limit: anyone who knows a roll number can lock that candidate out for the window by guessing wrong. There is no limit per IP address. That belongs in the proxy or CDN in front, which this repo does not have.
+- Not done: per IP limits, token expiry beyond 24 hours (7 days with `npm run token`), real login, TLS.
 
 ## Using AI
 
