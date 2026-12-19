@@ -23,9 +23,9 @@ npm run scenarios
 
 `stack:up` builds one image and starts Postgres, Redis, an S3 store, the simulators, the five services and eight workers, each in its own container. The first build takes a few minutes. It waits until the APIs are healthy.
 
-`npm run scenarios` then plays a whole exam through the real APIs: 240 applicants, payments with faults, allocation, a centre cancelled, admit cards, scanned sheets (some corrupt), answer keys and a key revision, normalisation, results at a set minute, objections and refunds. It prints a line per check and ends with how many passed. It takes about 3 minutes. It needs a clean stack, so run `npm run stack:reset` and `npm run stack:up` again before a second run.
+`npm run scenarios` then plays a whole exam through the real APIs: 240 applicants, payments with faults, allocation, a centre cancelled, admit cards, scanned sheets (some corrupt), answer keys and a key revision, normalisation, results at a set minute, objections and refunds. It prints a line per check and ends with how many passed. It takes about 11 minutes on my laptop with the default 240 applicants. It needs a clean stack, so run `npm run stack:reset` and `npm run stack:up` again before a second run.
 
-Options: `npm run scenarios -- --seed 2 --applicants 100`.
+Options: `npm run scenarios -- --seed 2 --applicants 100`. The runner registers the department webhooks at `http://sims:4002`, which is how the containers see the simulator. If you run the services outside Docker, set `DEPARTMENT_WEBHOOK_BASE=http://localhost:4002` first.
 
 There is also a `scenarios:docker` script that runs the same thing inside a container. I have not run that one on a fresh machine, the host version is the one I tested.
 

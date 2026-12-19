@@ -913,7 +913,7 @@ async function notificationChecks(): Promise<void> {
 
 async function departmentChecks(): Promise<void> {
   phase('Scenario 14: a corrected revision is pushed to every department, in order, once');
-  const base = URLS.vendor;
+  const base = process.env.DEPARTMENT_WEBHOOK_BASE ?? (URLS.vendor.includes('localhost') ? 'http://sims:4002' : URLS.vendor);
   const ids = ['dept-a', 'dept-b', 'dept-c'];
   await vendor('PUT', '/control/departments/dept-b', { mode: 'lose_first' });
   await vendor('PUT', '/control/departments/dept-c', { mode: 'down' });

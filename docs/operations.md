@@ -9,7 +9,7 @@ You need Docker Desktop. Node 22 is only needed to run the scenario runner, the 
 ```
 npm install
 npm run stack:up          # builds the image, starts everything, waits until healthy
-npm run scenarios         # runs the scenario runner against it (about 3 minutes)
+npm run scenarios         # runs the scenario runner against it (about 11 minutes)
 npm run stack:down        # stop, keep the data
 npm run stack:reset       # stop and wipe all volumes
 ```
