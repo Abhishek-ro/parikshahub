@@ -1,5 +1,7 @@
 # ParikshaHub: decisions (draft v1)
 
+This is the plan I wrote before building. What was actually built is in `solution.md`, and where the two differ, `solution.md` is right (section 10 there lists the differences). Section 8 below, "Where I used AI", is now in `operations.md`.
+
 Written Sat 19 Dec 2026 for the Algohire take-home. Deadline is Sun 20 Dec, 5 pm IST. This is a draft. Anything I am unsure about is in section 3 and needs a yes or a change.
 
 ## Needs a yes before I build
@@ -171,4 +173,4 @@ S3 store is SeaweedFS. MinIO stopped publishing its community Docker image in Oc
 
 ## 8. Where I used AI
 
-Filled in at the end, with what I checked and how.
+Moved to the last section of `operations.md`, with what I checked and how.

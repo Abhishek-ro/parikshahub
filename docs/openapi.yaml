@@ -1,0 +1,780 @@
+openapi: 3.1.0
+info:
+  title: ParikshaHub API
+  version: 1.0.0
+  description: |
+    Four services, each with its own base URL. Every route except the public ones needs
+    `Authorization: Bearer <jwt>`. Roles are candidate, reviewer, admin, department, ops and hub.
+    A candidate token is returned by `POST /applicants`. Other tokens come from `npm run token -- <role>`.
+
+    Response bodies are described loosely. The exact shapes are in the code under
+    `src/services/<service>/api.ts`. Error bodies are `{ "error": "text", "code": "short_code" }`,
+    and a failed validation also has `issues`. Only the main status codes are listed per route.
+servers:
+  - url: http://localhost:3001
+    description: registration
+  - url: http://localhost:3002
+    description: allocation
+  - url: http://localhost:3003
+    description: scoring
+  - url: http://localhost:3004
+    description: results
+security:
+  - bearer: []
+tags:
+  - name: registration
+  - name: allocation
+  - name: scoring
+  - name: results
+paths:
+  /health:
+    get:
+      summary: Health check (every service)
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+
+  /applicants:
+    post:
+      tags: [registration]
+      summary: Register an applicant and finish the application
+      description: Public. Returns the applicant and a candidate token. Port 3001.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fullName, dateOfBirth, districtPreferences]
+              properties:
+                fullName: { type: string }
+                dateOfBirth: { type: string, format: date }
+                email: { type: string }
+                phone: { type: string }
+                districtPreferences:
+                  type: array
+                  minItems: 3
+                  maxItems: 3
+                  description: Three different districts, most wanted first.
+                  items: { type: string }
+                needsGroundFloor: { type: boolean }
+                needsScribe: { type: boolean }
+                waiverEligible: { type: boolean }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '400': { $ref: '#/components/responses/Error' }
+  /applicants/{applicantId}:
+    get:
+      tags: [registration]
+      summary: Get an applicant (self, admin or ops)
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /applicants/{applicantId}/fee-payment:
+    post:
+      tags: [registration]
+      summary: Start the exam fee payment (the applicant only)
+      description: |
+        Safe to repeat. Returns the existing live payment if there is one.
+        202 while the payment is PENDING, 200 otherwise. Port 3001.
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '202': { $ref: '#/components/responses/Accepted' }
+    get:
+      tags: [registration]
+      summary: Status of the exam fee payment (self, admin, ops)
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /applicants/{applicantId}/refunds:
+    get:
+      tags: [registration]
+      summary: Refunds for this applicant
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /objections/{objectionId}/fee-payment:
+    post:
+      tags: [registration]
+      summary: Start the objection fee payment (candidate)
+      description: |
+        Fails until registration has heard about the objection, so retry after a moment.
+        202 while the payment is PENDING, 200 otherwise.
+      parameters: [{ $ref: '#/components/parameters/objectionId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '202': { $ref: '#/components/responses/Accepted' }
+    get:
+      tags: [registration]
+      summary: Status of the objection fee payment (candidate who owns it, admin, ops)
+      parameters: [{ $ref: '#/components/parameters/objectionId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /gateway/callback:
+    post:
+      tags: [registration]
+      summary: Payment gateway callback
+      description: |
+        Public but signed. The `x-gateway-signature` header is checked against the raw body.
+        A callback only makes us ask the gateway for the real status. It never decides by itself.
+      security: []
+      parameters:
+        - name: x-gateway-signature
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eventId, reference, status]
+              properties:
+                eventId: { type: string }
+                reference: { type: string }
+                gatewayRef: { type: string }
+                status: { type: string }
+                amountPaise: { type: integer }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '401': { $ref: '#/components/responses/Error' }
+  /admin/payments/{paymentId}/resolve-dispute:
+    post:
+      tags: [registration]
+      summary: Resolve a DISPUTED payment (admin)
+      parameters:
+        - name: paymentId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              properties:
+                outcome: { type: string, enum: [SUCCEEDED, FAILED] }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/refunds:
+    get:
+      tags: [registration]
+      summary: List refunds (admin, ops)
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [PENDING, SUCCEEDED, FAILED] }
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/refunds:
+    get:
+      tags: [registration]
+      summary: Refund audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/fees:
+    get:
+      tags: [registration]
+      summary: Fee audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+
+  /admin/centres/{centreId}:
+    put:
+      tags: [allocation]
+      summary: Create or replace a centre and its seats per shift (admin). Port 3002.
+      parameters: [{ $ref: '#/components/parameters/centreId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, district, slots]
+              properties:
+                name: { type: string }
+                district: { type: string }
+                slots:
+                  type: array
+                  items:
+                    type: object
+                    required: [shift, seats]
+                    properties:
+                      shift: { type: integer, minimum: 1 }
+                      seats: { type: integer, minimum: 0 }
+                      groundFloorSeats: { type: integer, minimum: 0 }
+                      scribeSeats: { type: integer, minimum: 0 }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '400': { $ref: '#/components/responses/Error' }
+  /admin/centres/{centreId}/cancel:
+    post:
+      tags: [allocation]
+      summary: Cancel a centre and re-seat its candidates (admin)
+      description: Runs the re-seating and queues new card versions for the people who moved.
+      parameters: [{ $ref: '#/components/parameters/centreId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/allocation/runs:
+    post:
+      tags: [allocation]
+      summary: Run the allocation (admin)
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+    get:
+      tags: [allocation]
+      summary: List allocation runs (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/allocation/unallocated:
+    get:
+      tags: [allocation]
+      summary: Applicants with no seat (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/allocation:
+    get:
+      tags: [allocation]
+      summary: Allocation audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /applicants/{applicantId}/seat:
+    get:
+      tags: [allocation]
+      summary: Seat for an applicant (self, admin, ops). Port 3002.
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/Error' }
+  /admin/admit-cards/generate:
+    post:
+      tags: [allocation]
+      summary: Generate admit cards for everyone with a seat (admin)
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+  /admin/admit-cards/batches/{batchId}:
+    get:
+      tags: [allocation]
+      summary: Progress of a card generation batch (admin, ops)
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/admit-cards:
+    get:
+      tags: [allocation]
+      summary: Admit card audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /applicants/{applicantId}/admit-card:
+    get:
+      tags: [allocation]
+      summary: Admit card status and details (self, admin, ops)
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /applicants/{applicantId}/admit-card/download:
+    get:
+      tags: [allocation]
+      summary: Download the admit card PDF
+      description: 200 with the PDF, 202 while it is still being made, 409 if the applicant has no seat.
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      responses:
+        '200':
+          description: PDF
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+        '202': { $ref: '#/components/responses/Accepted' }
+        '409': { $ref: '#/components/responses/Error' }
+  /applicants/{applicantId}/admit-card/reissue:
+    post:
+      tags: [allocation]
+      summary: Ask for a new version of the card (the applicant or admin)
+      description: Ignored while the first card is still pending. The body of the 202 has `newVersions`.
+      parameters: [{ $ref: '#/components/parameters/applicantId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, enum: [PHOTO_UPDATE, CORRECTION] }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+  /verify/{token}:
+    get:
+      tags: [allocation]
+      summary: Check a QR token from an admit card (public)
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /hubs/{hubId}/batches:
+    post:
+      tags: [scoring]
+      summary: Open a scan batch (hub). Port 3003.
+      description: Needs role hub with subject equal to the hub id, or admin.
+      parameters: [{ $ref: '#/components/parameters/hubId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [batchId, expectedSheets]
+              properties:
+                batchId: { type: string }
+                expectedSheets: { type: integer, minimum: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '201': { $ref: '#/components/responses/Created' }
+  /hubs/{hubId}/batches/{batchId}:
+    get:
+      tags: [scoring]
+      summary: Batch progress (hub)
+      parameters:
+        - $ref: '#/components/parameters/hubId'
+        - $ref: '#/components/parameters/batchId'
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /hubs/{hubId}/batches/{batchId}/sheets/{sheetNo}:
+    put:
+      tags: [scoring]
+      summary: Upload one scanned sheet (hub)
+      description: |
+        Raw bytes of the file. Send the SHA-256 of the bytes in `x-content-sha256`.
+        Uploading the same sheet number again with the same bytes returns the same sheet.
+      parameters:
+        - $ref: '#/components/parameters/hubId'
+        - $ref: '#/components/parameters/batchId'
+        - name: sheetNo
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: x-content-sha256
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '201': { $ref: '#/components/responses/Created' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /admin/review:
+    get:
+      tags: [scoring]
+      summary: Sheets waiting for a person to read them (reviewer, admin)
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [OPEN, RESOLVED, REJECTED], default: OPEN }
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/review/{reviewId}/resolve:
+    post:
+      tags: [scoring]
+      summary: Enter the roll number and answers by hand (reviewer, admin)
+      description: '`reviewId` is the `id` of the review item, not the sheet id.'
+      parameters: [{ $ref: '#/components/parameters/reviewId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rollNo, answers]
+              properties:
+                rollNo: { type: string, pattern: '^PH26[0-9]{7}$' }
+                answers:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  description: One entry per question. A, B, C, D, or null for blank.
+                  items: { type: [string, 'null'], enum: [A, B, C, D, null] }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '409': { $ref: '#/components/responses/Error' }
+  /admin/review/{reviewId}/reject:
+    post:
+      tags: [scoring]
+      summary: Reject a sheet from the review queue (reviewer, admin)
+      parameters: [{ $ref: '#/components/parameters/reviewId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/sheets/{sheetId}/reject:
+    post:
+      tags: [scoring]
+      summary: Reject any sheet, including a quarantined or unscorable one (admin, reviewer)
+      parameters: [{ $ref: '#/components/parameters/sheetId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/sheets/{sheetId}/scores:
+    get:
+      tags: [scoring]
+      summary: Every score this sheet has had (admin, reviewer)
+      parameters: [{ $ref: '#/components/parameters/sheetId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/scans/summary:
+    get:
+      tags: [scoring]
+      summary: Sheet counts by state (admin, ops, reviewer)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/scans:
+    get:
+      tags: [scoring]
+      summary: Scan audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/keys/initial:
+    post:
+      tags: [scoring]
+      summary: Publish the first answer key for every shift (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, shifts]
+              properties:
+                reason: { type: string, minLength: 3 }
+                shifts:
+                  type: array
+                  items:
+                    type: object
+                    required: [shift, answers]
+                    properties:
+                      shift: { type: integer, minimum: 1 }
+                      answers:
+                        type: array
+                        minItems: 1
+                        maxItems: 500
+                        items: { type: string, enum: [A, B, C, D] }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+  /admin/keys/revisions:
+    post:
+      tags: [scoring]
+      summary: Change an answer or drop a question (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, changes]
+              properties:
+                reason: { type: string, minLength: 5 }
+                changes:
+                  type: array
+                  items:
+                    type: object
+                    required: [shift, question]
+                    properties:
+                      shift: { type: integer, minimum: 1 }
+                      question: { type: integer, minimum: 1 }
+                      answer: { type: string, enum: [A, B, C, D] }
+                      dropped: { type: boolean }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+  /admin/keys:
+    get:
+      tags: [scoring]
+      summary: All key versions (admin, ops, reviewer)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/revisions:
+    get:
+      tags: [scoring]
+      summary: Revision runs and why they are waiting (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/normalisations:
+    post:
+      tags: [scoring]
+      summary: Start a normalisation (admin)
+      description: Refused while sheets are unread, in review, quarantined or unscorable, or while a revision run is open.
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        '409': { $ref: '#/components/responses/Error' }
+  /admin/normalisations/latest:
+    get:
+      tags: [scoring]
+      summary: Latest normalisation (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/Error' }
+  /objections:
+    post:
+      tags: [scoring]
+      summary: Raise an objection (candidate)
+      description: 201 for a new objection, 200 with the same id if this candidate already objected to this question.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [questionNo, reason]
+              properties:
+                questionNo: { type: integer, minimum: 1, maximum: 500 }
+                claimedAnswer: { type: string, enum: [A, B, C, D] }
+                reason: { type: string, minLength: 5, maxLength: 1000 }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '201': { $ref: '#/components/responses/Created' }
+  /objections/mine:
+    get:
+      tags: [scoring]
+      summary: My objections (candidate)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/objections:
+    get:
+      tags: [scoring]
+      summary: List objections (admin, ops, reviewer)
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [AWAITING_FEE, PAID, UPHELD, REJECTED] }
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/objections/{objectionId}/ruling:
+    post:
+      tags: [scoring]
+      summary: Uphold or reject a paid objection (admin, reviewer)
+      description: 201 the first time, 200 for the same ruling again, 409 for the opposite ruling.
+      parameters: [{ $ref: '#/components/parameters/objectionId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, note]
+              properties:
+                decision: { type: string, enum: [UPHOLD, REJECT] }
+                note: { type: string, minLength: 3, maxLength: 1000 }
+                keyVersion: { type: integer }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '201': { $ref: '#/components/responses/Created' }
+        '409': { $ref: '#/components/responses/Error' }
+  /admin/audit/objections:
+    get:
+      tags: [scoring]
+      summary: Objection audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/scoring:
+    get:
+      tags: [scoring]
+      summary: Scoring audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+
+  /results/lookup:
+    get:
+      tags: [results]
+      summary: Look up a result by roll number and date of birth (public). Port 3004.
+      description: |
+        Same 404 for "not published yet", "wrong date of birth" and "no such roll number".
+      security: []
+      parameters:
+        - name: rollNo
+          in: query
+          required: true
+          schema: { type: string }
+        - name: dob
+          in: query
+          required: true
+          schema: { type: string, format: date }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '404': { $ref: '#/components/responses/Error' }
+  /merit:
+    get:
+      tags: [results]
+      summary: Merit list, one page at a time (department, admin)
+      parameters:
+        - name: revision
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+        - name: cursor
+          in: query
+          description: '`rank:rollNo` of the last row of the previous page.'
+          schema: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/results/readiness:
+    get:
+      tags: [results]
+      summary: Can results be staged now, and if not why (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/results/revisions:
+    post:
+      tags: [results]
+      summary: Stage a results revision with a publish time (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [publishAt, reason]
+              properties:
+                publishAt:
+                  type: string
+                  format: date-time
+                  description: ISO time with an offset, in the future.
+                reason: { type: string }
+                normalisationVersion: { type: integer }
+      responses:
+        '201': { $ref: '#/components/responses/Created' }
+        '409': { $ref: '#/components/responses/Error' }
+    get:
+      tags: [results]
+      summary: All results revisions (admin, ops, department)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/results/candidates/{rollNo}:
+    get:
+      tags: [results]
+      summary: Every staged score for one roll number (admin only)
+      parameters:
+        - name: rollNo
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/results:
+    get:
+      tags: [results]
+      summary: Results audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    applicantId:
+      name: applicantId
+      in: path
+      required: true
+      schema: { type: string }
+    objectionId:
+      name: objectionId
+      in: path
+      required: true
+      schema: { type: string }
+    centreId:
+      name: centreId
+      in: path
+      required: true
+      schema: { type: string }
+    hubId:
+      name: hubId
+      in: path
+      required: true
+      schema: { type: string }
+    batchId:
+      name: batchId
+      in: path
+      required: true
+      schema: { type: string }
+    sheetId:
+      name: sheetId
+      in: path
+      required: true
+      schema: { type: string }
+    reviewId:
+      name: reviewId
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1 }
+  responses:
+    Ok:
+      description: OK
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: true }
+    Created:
+      description: Created
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: true }
+    Accepted:
+      description: Accepted, still working on it
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: true }
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+              code: { type: string }
+              issues: { type: array, items: { type: object } }

@@ -1,0 +1,31 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; color: #1c1c1c; background: #f4f4f1; }
+header { background: #1f2937; color: #fff; padding: 10px 20px; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+header h1 { font-size: 17px; margin: 0 8px 0 0; }
+header a { color: #cbd5e1; text-decoration: none; padding: 3px 8px; border-radius: 4px; }
+header a:hover { background: #374151; }
+header a.here { background: #fff; color: #1f2937; }
+.tokenbar { background: #e8e6df; padding: 8px 20px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px; }
+.tokenbar input { flex: 1; min-width: 260px; font: 12px monospace; padding: 5px; }
+.tokenbar .who { color: #444; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px 20px 60px; }
+h2 { margin: 28px 0 8px; font-size: 16px; border-bottom: 1px solid #c9c7bd; padding-bottom: 4px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+.card { background: #fff; border: 1px solid #d6d4cb; border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.card h3 { margin: 0; font-size: 14px; }
+.card .note { margin: 0; font-size: 12px; color: #555; }
+.card label { display: flex; flex-direction: column; font-size: 12px; color: #444; gap: 2px; }
+.card label.check { flex-direction: row; align-items: center; gap: 6px; }
+.card input, .card select, .card textarea { font: 13px system-ui, sans-serif; padding: 5px; border: 1px solid #b9b7ad; border-radius: 3px; }
+.card textarea { font-family: monospace; min-height: 90px; }
+.card button { align-self: flex-start; background: #2563eb; color: #fff; border: 0; border-radius: 4px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+.card button:disabled { background: #94a3b8; cursor: wait; }
+.out { margin: 0; background: #111827; color: #e5e7eb; padding: 8px; border-radius: 4px; font: 12px/1.4 monospace; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; display: none; }
+.out.show { display: block; }
+.out .st { display: block; font-weight: bold; margin-bottom: 4px; }
+.out .st.ok { color: #86efac; }
+.out .st.bad { color: #fca5a5; }
+.out a { color: #93c5fd; }
+.lead { max-width: 760px; }
+table.list { border-collapse: collapse; background: #fff; }
+table.list td, table.list th { border: 1px solid #d6d4cb; padding: 5px 10px; text-align: left; }

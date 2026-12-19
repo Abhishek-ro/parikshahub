@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ParikshaHub</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main id="app">
+    <div class="lead">
+      <h2>What this is</h2>
+      <p>Plain pages to drive the four services by hand, one page per role. Nothing here has logic of its own. Every box sends one request to a real API and shows the raw answer.</p>
+      <h2>Before you start</h2>
+      <p>The stack has to be running (<code>npm run stack:up</code>) and this page started with <code>npm run web</code>.</p>
+      <h2>Tokens</h2>
+      <p>There is no login. Paste a token in the bar at the top of each page, and the page remembers it. Each page keeps its own token, so switching between admin and candidate does not lose either one. The candidate page makes its own token when you register. For the other roles, run this in the project folder and paste what it prints:</p>
+      <table class="list">
+        <tr><th>Page</th><th>Command</th></tr>
+        <tr><td>Hub</td><td><code>npm run token -- hub hub-1</code></td></tr>
+        <tr><td>Reviewer</td><td><code>npm run token -- reviewer</code></td></tr>
+        <tr><td>Admin</td><td><code>npm run token -- admin</code></td></tr>
+        <tr><td>Results (merit list)</td><td><code>npm run token -- department</code></td></tr>
+        <tr><td>Results (lookup)</td><td>no token</td></tr>
+      </table>
+      <h2>A good order</h2>
+      <p>Admin: add a few centres, then register some candidates on the Candidate page and pay their fee, then back on Admin run the allocation and generate admit cards. After the exam: Hub uploads sheets, Admin publishes the key and normalises, stages the results at a time, and the Results page shows them when the minute comes.</p>
+      <p>The payment gateway here is a simulator, so a candidate "pays" with a box on the Candidate page that tells the simulator the payment went through.</p>
+    </div>
+  </main>
+  <script src="/common.js"></script>
+  <script>PH.page('Home', 'index.html');</script>
+</body>
+</html>
