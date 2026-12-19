@@ -305,8 +305,8 @@ export class ResultsService {
     });
   }
 
-  async currentRevision(client: Pool | Client = this.deps.pool) {
-    const now = this.deps.clock.now();
+  async currentRevision(client: Pool | Client = this.deps.pool, at?: Date) {
+    const now = at ?? this.deps.clock.now();
     const res = await client.query<{ revision: number; publish_at: Date; candidates: number }>(
       `SELECT revision, publish_at, candidates FROM result_revisions WHERE publish_at <= $1 ORDER BY revision DESC LIMIT 1`,
       [now],
@@ -316,30 +316,41 @@ export class ResultsService {
 
   async lookup(rollNo: string, dob: string): Promise<LookupResult> {
     const { pool } = this.deps;
-    const current = await this.currentRevision();
+    const now = this.deps.clock.now();
+    const res = await pool.query<{
+      revision: number;
+      publish_at: Date;
+      candidates: number;
+      shift: number;
+      raw_quarters: number;
+      normalised: string;
+      merit_rank: number;
+    }>(
+      `SELECT v.revision, v.publish_at, v.candidates, r.shift, r.raw_quarters, r.normalised::text AS normalised, r.merit_rank
+       FROM (SELECT revision, publish_at, candidates FROM result_revisions
+             WHERE publish_at <= $1 ORDER BY revision DESC LIMIT 1) v
+       JOIN results r ON r.revision = v.revision AND r.roll_no = $2
+       JOIN applicants a ON a.applicant_id = r.applicant_id AND a.date_of_birth = $3`,
+      [now, rollNo, dob],
+    );
+    const row = res.rows[0];
+    if (row) {
+      return {
+        rollNo,
+        shift: row.shift,
+        rawMarks: quartersToMarks(row.raw_quarters),
+        normalisedMarks: row.normalised,
+        rank: row.merit_rank,
+        outOf: row.candidates,
+        revision: row.revision,
+        publishedAt: row.publish_at.toISOString(),
+      };
+    }
+    const current = await this.currentRevision(pool, now);
     if (!current) {
       throw new HttpError(404, 'results are not published yet', 'not_published');
     }
-    const res = await pool.query<{ shift: number; raw_quarters: number; normalised: string; merit_rank: number }>(
-      `SELECT r.shift, r.raw_quarters, r.normalised::text AS normalised, r.merit_rank
-       FROM results r JOIN applicants a ON a.applicant_id = r.applicant_id
-       WHERE r.revision = $1 AND r.roll_no = $2 AND a.date_of_birth = $3`,
-      [current.revision, rollNo, dob],
-    );
-    const row = res.rows[0];
-    if (!row) {
-      throw new HttpError(404, 'no result for this roll number and date of birth', 'not_found');
-    }
-    return {
-      rollNo,
-      shift: row.shift,
-      rawMarks: quartersToMarks(row.raw_quarters),
-      normalisedMarks: row.normalised,
-      rank: row.merit_rank,
-      outOf: current.candidates,
-      revision: current.revision,
-      publishedAt: current.publish_at.toISOString(),
-    };
+    throw new HttpError(404, 'no result for this roll number and date of birth', 'not_found');
   }
 
   async meritPage(revisionWanted: number | null, after: { rank: number; rollNo: string } | null, limit: number) {
