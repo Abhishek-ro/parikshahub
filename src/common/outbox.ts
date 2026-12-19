@@ -27,6 +27,31 @@ export async function addEvent(
   return envelope;
 }
 
+export async function addEvents(
+  client: Client,
+  producer: string,
+  inputs: NewEvent[],
+  now: Date,
+  chunkSize = 5000,
+): Promise<void> {
+  for (let i = 0; i < inputs.length; i += chunkSize) {
+    const envelopes = inputs.slice(i, i + chunkSize).map((input) => buildEnvelope(producer, input, now));
+    await client.query(
+      `INSERT INTO outbox (event_id, type, version, aggregate_id, trace_id, occurred_at, payload)
+       SELECT * FROM unnest($1::uuid[], $2::text[], $3::int[], $4::text[], $5::text[], $6::timestamptz[], $7::jsonb[])`,
+      [
+        envelopes.map((e) => e.eventId),
+        envelopes.map((e) => e.type),
+        envelopes.map((e) => e.version),
+        envelopes.map((e) => e.aggregateId),
+        envelopes.map((e) => e.traceId),
+        envelopes.map((e) => e.occurredAt),
+        envelopes.map((e) => JSON.stringify(e.payload)),
+      ],
+    );
+  }
+}
+
 export interface RelayOptions {
   pool: Pool;
   redis: Redis;

@@ -2,17 +2,35 @@ import path from 'node:path';
 import pg from 'pg';
 import { createPool } from '../../src/common/db.js';
 import { runMigrations } from '../../src/common/migrate.js';
-import { TEST_DB_NAME, adminUrl, testDbUrl } from './env.js';
+import {
+  ALLOCATION_TEST_DB_NAME,
+  TEST_DB_NAME,
+  adminUrl,
+  allocationTestDbUrl,
+  testDbUrl,
+} from './env.js';
+
+async function ensureDatabase(admin: pg.Client, name: string, owner: string): Promise<void> {
+  const exists = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [name]);
+  if (exists.rowCount === 0) {
+    await admin.query(`CREATE DATABASE ${name} OWNER ${owner}`);
+  }
+}
 
 export default async function setup(): Promise<void> {
   const admin = new pg.Client({ connectionString: adminUrl() });
   await admin.connect();
-  const exists = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [TEST_DB_NAME]);
-  if (exists.rowCount === 0) {
-    await admin.query(`CREATE DATABASE ${TEST_DB_NAME} OWNER registration`);
-  }
+  await ensureDatabase(admin, TEST_DB_NAME, 'registration');
+  await ensureDatabase(admin, ALLOCATION_TEST_DB_NAME, 'allocation');
   await admin.end();
-  const pool = createPool(testDbUrl(), 2);
-  await runMigrations(pool, path.resolve('drizzle', 'registration'));
-  await pool.end();
+
+  const targets = [
+    { url: testDbUrl(), folder: 'registration' },
+    { url: allocationTestDbUrl(), folder: 'allocation' },
+  ];
+  for (const target of targets) {
+    const pool = createPool(target.url, 2);
+    await runMigrations(pool, path.resolve('drizzle', target.folder));
+    await pool.end();
+  }
 }
