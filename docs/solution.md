@@ -6,7 +6,7 @@ Everything here runs on one laptop with `docker compose`. Nothing is deployed. N
 
 ## 1. What is built
 
-Four services, one simulator, one scenario runner.
+Five services, two simulators, one scenario runner.
 
 | Piece | What it does |
 |---|---|
@@ -14,11 +14,12 @@ Four services, one simulator, one scenario runner.
 | allocation | centres and slots, seat allocation runs, centre cancellation, admit cards (PDF + QR), QR verify |
 | scoring | scan batches from hubs, sheet reading, review queue, answer keys and revisions, scoring, normalisation, objections and rulings |
 | results | staged result revisions, merit list, clock gated public lookup |
-| simulators | payment gateway with fault switches, scanning hub client with upload faults |
+| notifications | sms then whatsapp with receipts, rate limits and retries, push of each published revision to registered departments |
+| simulators | payment gateway with fault switches, messaging vendor and department receiver with fault switches, scanning hub client with upload faults |
 | scripts/scenarios.ts | drives the running system over HTTP, injects faults, checks every audit |
 | web | plain pages, one per role (candidate, hub, reviewer, admin, results), started with `npm run web`. Each box sends one request to a real API and shows the raw answer. No login, you paste a token. |
 
-Not built: the notifications service (SMS, WhatsApp, department delivery) and late offline attendance. Sections 5 and 9 have all of it.
+Late offline attendance lives in the allocation service (it knows the seats). Sections 5, 6 and 9 say how scenarios 13, 14 and 15 were read and what is missing.
 
 ## 2. How it fits together
 
@@ -45,6 +46,7 @@ Not built: the notifications service (SMS, WhatsApp, department delivery) and la
           S3 store (SeaweedFS) for PDFs and sheet files
 ```
 
+- A fifth service, notifications, is not drawn. It only listens to the registration, allocation and results streams, keeps its own copy of name, phone and roll number, and talks to the messaging vendor and to department webhooks. Attendance is in the allocation box because the seats are there.
 - One Postgres container, but one database and one login per service. A service cannot read another service's data, even by mistake.
 - State change and event are written in one database transaction (outbox). A relay copies rows to a Redis stream. A consumer applies an event and writes its inbox row in one transaction, so a repeated event does nothing.
 - Jobs (card chunks, sheet reads) are BullMQ jobs, but the database row is the truth and a sweeper re-adds a job if Redis lost it.
@@ -98,9 +100,9 @@ Not built: the notifications service (SMS, WhatsApp, department delivery) and la
 | 10 | Revised key and rescoring | Built. Test and runner. |
 | 11 | Scoring worker dies during rescoring | Built in tests (a crash switch in the worker). Not in the runner. |
 | 12 | Results at the minute, scoring stopped | Built. Test and runner. |
-| 13 | SMS vendor limits and drops | Not built. There is no notifications service. |
-| 14 | Corrected revision to departments | Partly. Revisions and the merit list exist. Pushing to departments does not. |
-| 15 | Late offline attendance | Not built. |
+| 13 | SMS vendor limits and drops | Built on my reading of the title, see section 6. The notifications service writes one row per (candidate, notice, channel) before it sends, uses the row id as the vendor's client reference, and backs off on 429 without counting it as a failed try. A try that timed out is checked at the vendor before it is sent again. No receipt in time or a failed receipt moves the candidate from SMS to WhatsApp. Test (28 tests, fake vendor) and runner (real vendor simulator that limits, drops, fails and loses answers). |
+| 14 | Corrected revision to departments | Built on my reading of the title. Departments register a webhook. Every published revision is pushed with an idempotency key and a signature, one at a time per department, and an older revision is never sent after a newer one exists (it is marked SUPERSEDED). A department that was down gets only the newest. Only a notice goes out (revision, reason, what it replaces, where the merit list is), not the list. Test and runner (one department flaky, one down through the correction). |
+| 15 | Late offline attendance | Built on my reading of the title. A hub uploads batches of scans taken offline. Each record keeps its scan time, the same record or batch twice changes nothing, a record id reused for another roll is reported, and a record for the wrong centre or a roll without a seat is stored and flagged, never rejected. Attendance never changes a seat. A summary gives present and absent per centre and shift. Test (9 tests) and runner. |
 | 16 | Corrupt sheet in the queue | Built. Test and runner. |
 | 17 | Event changes shape | Built. A consumer parks events newer than it knows (`parked.<group>`), upgrades older ones with upcasters, and sends the ones it cannot upgrade to the dead letter stream. `npm run parked` lists and replays. Test with a made up v2, and the runner injects a v2 into the live stream. No real upcaster exists because every event is still v1. Parked events come back after the ones that arrived meanwhile, so order is not kept. |
 | 18 | Rebuild the merit list | Built. `GET /admin/results/revisions/<n>/rebuild` recomputes the ranks from the staged scores and compares every row. `rebuildOf` on staging makes a new revision from the same scores when something differs. Test corrupts rows behind the service on purpose. The runner checks a real published list. Rank only. I did not build a rebuild of the staged scores themselves from the events. |
@@ -116,6 +118,7 @@ Where the brief was open I picked something and wrote down why. The full table i
 - Ties after wrong answers and date of birth share a rank. The tie-break order (normalised marks, fewer wrong answers, older date of birth) is my assumption.
 - A dropped question gives +1 mark to everyone in that shift, blank or wrong, and does not count as a wrong answer.
 - Candidates do not pick a shift. It comes from a hash of the applicant id.
+- Scenarios 13, 14 and 15: I did not have the text of the brief, only their titles, so I built my reading of each. 13 is a notification service that sends SMS first and WhatsApp when SMS fails or gets no receipt, against a vendor with a rate limit, no idempotency key, dropped messages and lost answers. 14 is pushing every published revision to registered departments, and only the newest one if a department missed several. 15 is attendance records scanned offline that reach us hours later and more than once. If the real wording asks for something else, the building blocks are there but the behaviour may need to change.
 - Nobody confirmed any of these. It is a take-home, so I decided and moved on.
 
 ## 7. Numbers
@@ -125,8 +128,8 @@ All on my own laptop (Windows, 6 GB RAM, Docker limited to about 3 GB). Small sc
 | What | Result |
 |---|---|
 | Scenario runner, Docker stack, 240 applicants, seed 1 | 70 of 70 checks passed in 161 s. 2 requests had to be sent again because Docker Desktop on Windows dropped the connection. |
-| Automated tests | 169 tests in 18 files, all passing on my last run, about 3 minutes. |
-| Scenario runner, scratch stack on a Linux VM, 60 applicants, seed 2 | 76 of 76 checks passed in 46 s. This includes the version 2 event, the rebuild check and the lookup lock. I have not run the new checks in your Docker stack yet. |
+| Automated tests | 206 tests in 20 files, all passing on my last run, about 3.5 minutes (run in two halves on my VM because of a time limit there). |
+| Scenario runner, scratch stack on a Linux VM, 60 applicants, seeds 2 and 3 | 107 of 107 checks passed in 68 s. This includes the version 2 event, the rebuild check, the lookup lock, late attendance, the department push and the notification run. I have not run the checks added after the first Docker run (everything after scenario 9 plus 13, 14, 15) in the Docker stack. |
 | Random sequence test | 8 seeds of 150 random steps each, about 75 s. Checks every invariant at the end of each run. |
 | Result lookup load test, 9 lakh results in the database, one Node process on the host | 35,884 requests, average 326 per second, peak planned 300 then a spike to 600. Valid lookups: median 19 ms, p95 142 ms, p99 206 ms, max 718 ms. No unexpected failures and no wrong answers (every answer was checked for the exact rank and roll number). k6 did not send 215 of the planned requests (0.6%) during the spike, so I do not claim a full 600 per second. k6 and the database ran on the same laptop. |
 | Seeding 9 lakh result rows | 64 s, 223 MB. |
@@ -146,7 +149,13 @@ Things I did not measure: allocation at 9 lakh, admit cards for 9 lakh, scan ing
 
 ## 9. Known limitations and bugs I know about
 
-- No notifications service. Candidates are not told anything. Scenarios 13, 14 (push) and 15 are not done.
+- Notifications are built on my reading of scenario 13 (no brief text in front of me). A message can still go out twice across channels: if the SMS was delivered but its receipt never came, the candidate gets a WhatsApp too after the receipt timeout. On one channel a message is never sent twice, that is what the vendor lookup before a retry is for. If the vendor lookup itself is down the retry waits instead of sending.
+- The send rate limit is a token bucket inside one notifications process. With two replicas each has its own bucket, the vendor's 429 is what keeps them honest.
+- A corrected revision sends a result SMS to everyone with a roll number, not only to people whose result changed. The event does not say who changed.
+- Department delivery sends a notice, not the merit list. A department that wants the list reads `/merit` with its own token.
+- A department notice the department refuses (4xx other than 408 and 429) is FAILED at once and raises `DepartmentNoticeFailed`. An admin retries it with `POST /admin/departments/<id>/deliveries/<revision>/retry`.
+- Attendance flags are fixed at the time a batch arrives. If a seat moves later, old flags are not recomputed.
+- Contacts (name, phone) are copied into the notifications database from `ApplicationCompleted`. The phone number is new in that event, still version 1 because it only adds a field. A candidate who registered before that change has no phone and is skipped.
 - A payment I marked FAILED because the gateway never answered within 10 minutes, but which the gateway later created and charged, is only noticed if a callback arrives. The sweeper only re-queries PENDING payments. I have not checked whether the fees audit would show it.
 - The lookup limit is per roll number only. Anyone who knows a roll number can lock that candidate out for 15 minutes by guessing wrong ten times. There is no per IP limit. That needs a proxy in front, which there is not. If Redis is down the limit is skipped on purpose.
 - Parked events are not replayed in their original order.
@@ -179,7 +188,7 @@ decisions.md was written first. These parts of it did not happen or went another
 
 - D13 says the clock offset is set through an admin endpoint. It is a Redis key.
 - D12 says a lookup rate limit is not built, and that a wrong date and a roll number that does not exist share fixed 404s "before the minute" too. Now there is a per roll number limit, and before the minute the 404 has its own code (`not_published`) that says nothing about the candidate.
-- D14 notifications: not built.
+- D14 notifications: built, but not as written. There is a rate limit on our side (default 50 a second per channel, a bucket in the process) and the vendor's 429 is the real limit. No receipt moves the candidate to WhatsApp after a timeout (default 60 s, 8 s in Docker so the runner is quick).
 - D15 says a message with a newer version is parked. It is now (scenario 17), but there is no upcaster yet because no event has changed shape.
 - D16 says there is a script that prints one trace. There is not.
 - D17 says demo logins are seeded. They are not. Tokens come from `npm run token`.

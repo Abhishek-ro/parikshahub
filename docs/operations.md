@@ -24,7 +24,9 @@ Do not run the stack and `npm test` together. They share the same Postgres and R
 | 3002 | allocation API |
 | 3003 | scoring API |
 | 3004 | results API |
+| 3005 | notifications API (receipts, departments, audit) |
 | 4001 | simulators (payment gateway with control endpoints) |
+| 4002 | simulators (messaging vendor and department receiver with control endpoints) |
 | 5173 | role pages (`npm run web`, runs on the host, not in Docker) |
 | 5432 | Postgres |
 | 6379 | Redis |
@@ -84,6 +86,14 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | `SCORE_RUN_ATTEMPTS` | 5 | tries before a revision run is marked FAILED |
 | `RESULTS_ANNOUNCE_POLL_MS` | 500 | how often the announcer looks for a revision whose time has come |
 | `LOOKUP_MAX_MISSES` / `LOOKUP_MISS_WINDOW_SECONDS` | 10 / 900 | wrong tries allowed per roll number on the public lookup, and how long they are remembered |
+| `ATTENDANCE_LATE_AFTER_MS` | 3600000 | how old a scan must be, when it arrives, to be marked late |
+| `NOTIFY_SMS_PER_SECOND` / `NOTIFY_WHATSAPP_PER_SECOND` | 50 / 50 (60 in Docker) | our own send rate per channel, per process. 0 means no limit. |
+| `NOTIFY_MAX_ATTEMPTS` | 6 | tries on one channel before moving to the next. A vendor 429 does not count. |
+| `NOTIFY_BACKOFF_BASE_MS` / `NOTIFY_SEND_TIMEOUT_MS` | 500 / 3000 | first retry delay (doubles up to 30 s) and how long to wait for the vendor |
+| `NOTIFY_RECEIPT_TIMEOUT_MS` | 60000 (8000 in Docker) | no delivery receipt by then moves the candidate to WhatsApp |
+| `NOTIFY_CLAIM_TIMEOUT_MS` | 30000 | a message claimed by a worker that died is taken back after this |
+| `DEPT_MAX_ATTEMPTS` / `DEPT_BACKOFF_BASE_MS` / `DEPT_TIMEOUT_MS` | 8 / 500 / 3000 | department push retries |
+| `VENDOR_URL`, `VENDOR_SECRET`, `DEPARTMENT_SECRET` | sims:4002, dev secrets | where the vendor is and the secrets for receipts and department signatures |
 | `ADMIT_CRASH_AFTER`, `SCAN_CRASH_AFTER`, `SCORE_CRASH_AFTER` | 0 (off) | kill the worker after this many items. Only for crash tests. |
 
 ## Watching it
@@ -102,8 +112,10 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | `GET :3003/admin/audit/scoring` | mark arithmetic, no sheet on an old key, normalisation current, open and failed runs |
 | `GET :3003/admin/audit/objections` | rulings without a fee, two ruling events |
 | `GET :3004/admin/audit/results` | published rows agree with the staged scores and ranks |
+| `GET :3002/admin/audit/attendance` | records with the wrong applicant, clean records that are not at the candidate's seat |
+| `GET :3005/admin/audit/notifications` | messages stuck sending, sent without a vendor reference, failed SMS with no WhatsApp row, a department missing the latest revision, a department that got revisions out of order |
 
-- **Alerts** (there is no pager, these are events and rows to look at): `SheetQuarantined`, `SheetScoringFailed`, `RevisionRunFailed`, `RefundFailed`, `PaymentDisputed`, and any message in a `dlq.<group>` or `parked.<group>` stream.
+- **Alerts** (there is no pager, these are events and rows to look at): `SheetQuarantined`, `SheetScoringFailed`, `RevisionRunFailed`, `RefundFailed`, `PaymentDisputed`, `NotificationGaveUp`, `DepartmentNoticeFailed`, and any message in a `dlq.<group>` or `parked.<group>` stream.
 - **Dead letters:** `docker compose exec redis redis-cli XRANGE dlq.allocation - +` (same for the other groups).
 
 ## When something breaks
@@ -122,6 +134,10 @@ A candidate token comes back from `POST /applicants`. Send it as `Authorization:
 | A `parked.<group>` stream has messages | A consumer met an event version newer than it understands. Nothing is lost. Deploy the consumer that knows the new version, then `npm run parked -- list` and `npm run parked -- replay <group>`. Replayed events arrive after the ones that came in meanwhile. |
 | A merit list looks wrong | `GET :3004/admin/results/revisions/<n>/rebuild` (admin or ops) recomputes ranks from the staged scores and lists up to 20 rows that differ from what is stored. If something differs, stage a new revision from the same scores with `rebuildOf: <n>` in the body, a reason and a later publish time. The old revision stays. |
 | A candidate is locked out of the lookup | They got 10 wrong tries. It clears by itself after 15 minutes. To clear it now: `docker compose exec redis redis-cli DEL lookup-miss:<rollNo>`. |
+| Candidates say they got no message | `GET :3005/admin/notifications/applicants/<applicantId>` lists every message for that person with its status and the vendor reference. `SKIPPED` means no phone number on file. `FAILED` on both channels also raises `NotificationGaveUp`. |
+| The vendor is down or limiting | Nothing to do. Rows stay PENDING and are retried with a growing delay. 429 does not use up tries. `GET :3005/admin/notifications/summary` shows the counts. |
+| A department did not get a revision | `GET :3005/admin/departments/deliveries?revision=<n>`. A FAILED row is retried with `POST :3005/admin/departments/<id>/deliveries/<n>/retry`. A department that was down for several revisions only gets the newest one, on purpose. |
+| Attendance looks wrong | `GET :3002/admin/attendance/conflicts` lists records flagged for the wrong centre, an unknown roll or no seat, and rolls scanned at more than one centre. |
 | Dead letter stream has messages | Read them, fix the cause, then re-add the message to the source stream by hand. There is no tool for this. |
 | Tests or runner fail because of leftover data | `npm run stack:reset`. |
 

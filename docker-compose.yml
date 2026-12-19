@@ -6,8 +6,11 @@ x-env: &env
   ALLOCATION_DB_URL: postgres://allocation:allocation@postgres:5432/allocation
   SCORING_DB_URL: postgres://scoring:scoring@postgres:5432/scoring
   RESULTS_DB_URL: postgres://results:results@postgres:5432/results
+  NOTIFICATIONS_DB_URL: postgres://notifications:notifications@postgres:5432/notifications
   S3_ENDPOINT: http://s3:8333
   GATEWAY_URL: http://sims:4001
+  VENDOR_URL: http://sims:4002
+  NOTIFICATIONS_CALLBACK_URL: http://notifications:3005/callbacks
   REGISTRATION_PUBLIC_URL: http://registration:3001
   ALLOCATION_PUBLIC_URL: http://localhost:3002
   LOG_LEVEL: info
@@ -80,16 +83,17 @@ services:
     command: ["node", "dist/src/launch.js", "simulators/main"]
     environment:
       <<: *env
-      NODE_OPTIONS: --max-old-space-size=80
+      NODE_OPTIONS: --max-old-space-size=96
     ports:
       - "4001:4001"
+      - "4002:4002"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:4001/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 5s
-    mem_limit: 128m
+    mem_limit: 160m
 
   registration:
     <<: *app
@@ -181,6 +185,32 @@ services:
       start_period: 10s
     mem_limit: 192m
 
+  notifications:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/notifications/server", "services/notifications/worker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
+      NOTIFY_RECEIPT_TIMEOUT_MS: "8000"
+      NOTIFY_SMS_PER_SECOND: "60"
+      NOTIFY_WHATSAPP_PER_SECOND: "60"
+    ports:
+      - "3005:3005"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      sims:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3005/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    mem_limit: 192m
+
   runner:
     image: parikshahub-app
     profiles: ["runner"]
@@ -192,7 +222,9 @@ services:
       ALLOCATION_URL: http://allocation:3002
       SCORING_URL: http://scoring:3003
       RESULTS_URL: http://results:3004
+      NOTIFICATIONS_URL: http://notifications:3005
       GATEWAY_URL: http://sims:4001
+      VENDOR_URL: http://sims:4002
     depends_on:
       sims:
         condition: service_healthy
@@ -203,6 +235,8 @@ services:
       scoring:
         condition: service_healthy
       results:
+        condition: service_healthy
+      notifications:
         condition: service_healthy
     restart: "no"
     mem_limit: 256m

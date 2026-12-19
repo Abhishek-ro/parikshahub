@@ -1,7 +1,9 @@
+import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { authenticate, requireRole, requireSelfOrRole } from '../../common/auth.js';
 import { createApp, errorHandler, HttpError } from '../../common/http.js';
 import type { Logger } from '../../common/logger.js';
+import { attendanceBatchSchema, type AttendanceService } from './attendance.js';
 import type { CardService } from './cards.js';
 import type { AllocationConfig } from './config.js';
 import { centreSchema, type AllocationService } from './service.js';
@@ -14,9 +16,42 @@ export function buildApi(
   deps: { config: AllocationConfig; logger: Logger },
   service: AllocationService,
   cards: CardService,
+  attendance: AttendanceService,
 ) {
   const app = createApp('allocation');
   const auth = authenticate(deps.config.jwtSecret);
+
+  function hubAccess(req: Request, res: Response, next: NextFunction): void {
+    const claims = req.auth;
+    if (!claims) {
+      res.status(401).json({ error: 'missing token' });
+      return;
+    }
+    if (claims.role === 'admin' || (claims.role === 'hub' && claims.sub === req.params.hubId)) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: 'forbidden' });
+  }
+
+  app.post('/hubs/:hubId/attendance', auth, hubAccess, async (req, res) => {
+    const hubId = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).parse(req.params.hubId);
+    const input = attendanceBatchSchema.parse(req.body);
+    res.json(await attendance.ingest(hubId, input));
+  });
+
+  app.get('/admin/attendance/summary', auth, requireRole('admin', 'ops'), async (_req, res) => {
+    res.json(await attendance.summary());
+  });
+
+  app.get('/admin/attendance/conflicts', auth, requireRole('admin', 'ops'), async (req, res) => {
+    const limit = z.coerce.number().int().min(1).max(1000).default(100).parse(req.query.limit);
+    res.json(await attendance.conflicts(limit));
+  });
+
+  app.get('/admin/audit/attendance', auth, requireRole('admin', 'ops'), async (_req, res) => {
+    res.json(await attendance.audit());
+  });
 
   app.put('/admin/centres/:id', auth, requireRole('admin'), async (req, res) => {
     const input = centreSchema.parse(req.body);

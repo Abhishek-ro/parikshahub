@@ -2,7 +2,7 @@
 
 Backend for a big entrance exam: 9 lakh applicants, 450 centres, 3 shifts. It takes the application and the fee, seats every candidate, makes admit cards, reads scanned answer sheets, scores and normalises the marks, handles objections and refunds, and publishes results at an exact minute.
 
-This is a take-home for Algohire. I built it as four small services that talk through events, not one big app. Everything runs locally in Docker. There is no deployment and no live link.
+This is a take-home for Algohire. I built it as five small services that talk through events, not one big app. Everything runs locally in Docker. There is no deployment and no live link.
 
 Start with `docs/solution.md`. It says what is built, what is not, and what I measured.
 
@@ -21,7 +21,7 @@ npm run stack:up
 npm run scenarios
 ```
 
-`stack:up` builds one image and starts Postgres, Redis, an S3 store, a payment gateway simulator and the four services. The first build takes a few minutes. It waits until everything is healthy.
+`stack:up` builds one image and starts Postgres, Redis, an S3 store, a vendor and gateway simulator and the five services. The first build takes a few minutes. It waits until everything is healthy.
 
 `npm run scenarios` then plays a whole exam through the real APIs: 240 applicants, payments with faults, allocation, a centre cancelled, admit cards, scanned sheets (some corrupt), answer keys and a key revision, normalisation, results at a set minute, objections and refunds. It prints a line per check and ends with how many passed. It takes about 3 minutes. It needs a clean stack, so run `npm run stack:reset` and `npm run stack:up` again before a second run.
 
@@ -37,7 +37,9 @@ Stop it with `npm run stack:down`. `npm run stack:reset` also deletes the data.
 | 3002 | allocation (centres, seats, admit cards) |
 | 3003 | scoring (sheets, keys, marks, objections) |
 | 3004 | results (lookup, merit list, publishing) |
+| 3005 | notifications (sms, whatsapp, pushes to departments) |
 | 4001 | payment gateway simulator |
+| 4002 | messaging vendor and department simulator |
 
 ## Web pages
 
@@ -76,7 +78,7 @@ npm run infra:up
 npm test
 ```
 
-About 170 tests in 18 files, including a random test that fires duplicated, late and reordered events at the system and checks every invariant after each run, and tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
+About 205 tests in 20 files, including a random test that fires duplicated, late and reordered events at the system and checks every invariant after each run, and tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
 
 ## Load test
 
@@ -99,7 +101,8 @@ Run the last two in separate terminals. In PowerShell set the variable first: `$
 | `src/services/allocation` | centres, seat allocation, admit cards |
 | `src/services/scoring` | scan ingestion, review queue, keys, marking, normalisation, objections |
 | `src/services/results` | staged revisions, publish at a minute, lookup, merit list |
-| `src/simulators` | the payment gateway simulator, with fault switches |
+| `src/services/notifications` | sms then whatsapp, receipts, pushes of each published revision to departments |
+| `src/simulators` | the payment gateway and the messaging vendor / department simulators, with fault switches |
 | `src/common` | outbox, inbox, stream consumer, clock, auth, tracing |
 | `drizzle/<service>` | SQL migrations, one set per service |
 | `scripts/scenarios.ts` | the scenario runner |
@@ -119,7 +122,7 @@ Run the last two in separate terminals. In PowerShell set the variable first: `$
 
 ## What is not built
 
-Written out in `docs/solution.md` (sections 5 and 9). The main ones: notifications and late offline attendance are not built, the lookup limit is per roll number only (no per IP limit), no real event upcaster exists yet, nothing is deployed, and allocation, admit cards and normalisation were not measured at 9 lakh.
+Written out in `docs/solution.md` (sections 5 and 9). The main ones: the notifications, department push and attendance work is built on my reading of scenarios 13, 14 and 15 (I did not have the brief text, see `docs/solution.md` section 6), a message can still go out on both sms and whatsapp, the lookup limit is per roll number only (no per IP limit), no real event upcaster exists yet, nothing is deployed, and allocation, admit cards and normalisation were not measured at 9 lakh.
 
 ## Assumptions I made without confirmation
 

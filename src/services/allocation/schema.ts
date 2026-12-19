@@ -115,6 +115,30 @@ export const unallocated = pgTable('unallocated', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const attendanceRecords = pgTable(
+  'attendance_records',
+  {
+    recordId: text('record_id').primaryKey(),
+    hubId: text('hub_id').notNull(),
+    batchId: text('batch_id').notNull(),
+    rollNo: text('roll_no').notNull(),
+    applicantId: uuid('applicant_id'),
+    centreId: text('centre_id').notNull(),
+    seatCentreId: text('seat_centre_id'),
+    shift: integer('shift'),
+    scannedAt: timestamp('scanned_at', { withTimezone: true }).notNull(),
+    receivedAt: timestamp('received_at', { withTimezone: true }).notNull(),
+    late: boolean('late').notNull(),
+    flag: text('flag'),
+  },
+  (t) => [
+    index('attendance_roll_idx').on(t.rollNo, t.scannedAt),
+    index('attendance_applicant_idx').on(t.applicantId),
+    index('attendance_centre_idx').on(t.centreId),
+    check('attendance_flag', sql`${t.flag} is null or ${t.flag} in ('UNKNOWN_ROLL', 'NO_SEAT', 'WRONG_CENTRE')`),
+  ],
+);
+
 export const rollNumbers = pgTable('roll_numbers', {
   applicantId: uuid('applicant_id')
     .primaryKey()

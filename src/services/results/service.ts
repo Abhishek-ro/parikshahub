@@ -493,10 +493,10 @@ export class ResultsService {
     const { pool, clock } = this.deps;
     return tx(pool, async (client) => {
       const now = clock.now();
-      const due = await client.query<{ revision: number; norm_version: number; publish_at: Date; candidates: number }>(
+      const due = await client.query<{ revision: number; norm_version: number; publish_at: Date; candidates: number; reason: string }>(
         `UPDATE result_revisions SET announced_at = $1
          WHERE announced_at IS NULL AND publish_at <= $1
-         RETURNING revision, norm_version, publish_at, candidates`,
+         RETURNING revision, norm_version, publish_at, candidates, reason`,
         [now],
       );
       const rows = [...due.rows].sort((a, b) => a.revision - b.revision);
@@ -507,7 +507,14 @@ export class ResultsService {
           {
             type: 'ResultsPublished',
             aggregateId: String(r.revision),
-            payload: { revision: r.revision, normalisationVersion: r.norm_version, candidates: r.candidates, publishAt: r.publish_at.toISOString() },
+            payload: {
+              revision: r.revision,
+              normalisationVersion: r.norm_version,
+              candidates: r.candidates,
+              publishAt: r.publish_at.toISOString(),
+              reason: r.reason,
+              supersedes: r.revision > 1 ? r.revision - 1 : null,
+            },
           },
           now,
         );

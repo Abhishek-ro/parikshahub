@@ -15,6 +15,13 @@
       "when": 1797674280130,
       "tag": "0001_perpetual_legion",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797694415698,
+      "tag": "0002_attendance",
+      "breakpoints": true
     }
   ]
 }

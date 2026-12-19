@@ -10,6 +10,7 @@ export interface ApplicantRow {
   waiver_eligible: boolean;
   status: string;
   applied_at: Date | null;
+  phone?: string | null;
 }
 
 export function applicationCompletedPayload(
@@ -25,5 +26,6 @@ export function applicationCompletedPayload(
     needsScribe: row.needs_scribe,
     appliedAt: row.applied_at ? row.applied_at.toISOString() : null,
     feeStatus,
+    phone: row.phone ?? null,
   };
 }

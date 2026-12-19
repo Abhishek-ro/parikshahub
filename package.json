@@ -34,7 +34,10 @@
     "dev:score-worker": "tsx src/services/scoring/scoreWorker.ts",
     "generate:results": "drizzle-kit generate --config drizzle.results.config.ts",
     "dev:results": "tsx src/services/results/server.ts",
-    "dev:results-worker": "tsx src/services/results/worker.ts"
+    "dev:results-worker": "tsx src/services/results/worker.ts",
+    "generate:notifications": "drizzle-kit generate --config drizzle.notifications.config.ts",
+    "dev:notifications": "tsx src/services/notifications/server.ts",
+    "dev:notifications-worker": "tsx src/services/notifications/worker.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1194.0",

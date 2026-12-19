@@ -111,7 +111,7 @@ export async function startAllocationHarness(options: HarnessOptions): Promise<A
     async resetState() {
       counter = 0;
       await pool.query(
-        'TRUNCATE admit_cards, roll_numbers, unallocated, seat_assignments, allocation_runs, slots, centres, applicants, outbox, inbox CASCADE',
+        'TRUNCATE attendance_records, admit_cards, roll_numbers, unallocated, seat_assignments, allocation_runs, slots, centres, applicants, outbox, inbox CASCADE',
       );
     },
     api: (method, path, opts = {}) => request(method, path, opts.token, opts.body),

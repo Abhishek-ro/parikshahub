@@ -3,7 +3,7 @@ info:
   title: ParikshaHub API
   version: 1.0.0
   description: |
-    Four services, each with its own base URL. Every route except the public ones needs
+    Five services, each with its own base URL. Every route except the public ones needs
     `Authorization: Bearer <jwt>`. Roles are candidate, reviewer, admin, department, ops and hub.
     A candidate token is returned by `POST /applicants`. Other tokens come from `npm run token -- <role>`.
 
@@ -19,6 +19,8 @@ servers:
     description: scoring
   - url: http://localhost:3004
     description: results
+  - url: http://localhost:3005
+    description: notifications
 security:
   - bearer: []
 tags:
@@ -26,6 +28,7 @@ tags:
   - name: allocation
   - name: scoring
   - name: results
+  - name: notifications
 paths:
   /health:
     get:
@@ -733,6 +736,155 @@ paths:
     get:
       tags: [results]
       summary: Results audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+
+  /hubs/{hubId}/attendance:
+    post:
+      tags: [allocation]
+      summary: Upload a batch of attendance scans taken offline (hub with that id, admin)
+      description: |
+        Port 3002. Each record keeps its own scan time. A record id sent again is a duplicate and
+        changes nothing. A record id reused for another roll number or scan time is reported as a
+        conflict and not stored. A record for another centre than the candidate's seat, a roll number
+        that does not exist or a candidate without a seat is stored and flagged.
+      parameters:
+        - { name: hubId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [batchId, records]
+              properties:
+                batchId: { type: string }
+                records:
+                  type: array
+                  minItems: 1
+                  maxItems: 2000
+                  items:
+                    type: object
+                    required: [recordId, rollNo, centreId, scannedAt]
+                    properties:
+                      recordId: { type: string }
+                      rollNo: { type: string, pattern: '^PH26\d{7}$' }
+                      centreId: { type: string }
+                      scannedAt: { type: string, format: date-time }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /admin/attendance/summary:
+    get:
+      tags: [allocation]
+      summary: Present and absent per centre and shift, and totals (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/attendance/conflicts:
+    get:
+      tags: [allocation]
+      summary: Flagged records and rolls scanned at more than one centre (admin, ops)
+      parameters:
+        - { $ref: '#/components/parameters/limit' }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/audit/attendance:
+    get:
+      tags: [allocation]
+      summary: Attendance audit (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+
+  /callbacks/{channel}:
+    post:
+      tags: [notifications]
+      summary: Delivery receipt from the messaging vendor
+      description: |
+        Port 3005. Public, but the body must be signed with the vendor secret (`x-vendor-signature`,
+        HMAC SHA256 of the raw body). `channel` is `sms` or `whatsapp`. `clientRef` is the id we
+        sent with the message. A receipt for an unknown message is answered 200 and ignored, a second
+        copy of a receipt changes nothing, and a receipt may arrive before the answer to our send.
+      security: []
+      parameters:
+        - { name: channel, in: path, required: true, schema: { type: string, enum: [sms, whatsapp] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messageId, clientRef, status]
+              properties:
+                messageId: { type: string }
+                clientRef: { type: string, format: uuid }
+                status: { type: string, enum: [DELIVERED, FAILED] }
+                reason: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '401': { $ref: '#/components/responses/Error' }
+  /admin/notifications/summary:
+    get:
+      tags: [notifications]
+      summary: Counts by kind, channel and status, and department deliveries (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/notifications/applicants/{applicantId}:
+    get:
+      tags: [notifications]
+      summary: Every message for one applicant (admin, ops)
+      parameters:
+        - { $ref: '#/components/parameters/applicantId' }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/departments:
+    get:
+      tags: [notifications]
+      summary: Registered departments and the last revision each one got (admin, ops)
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/departments/{id}:
+    put:
+      tags: [notifications]
+      summary: Register or change a department's webhook (admin)
+      description: A new department also gets the latest published revision.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, webhookUrl]
+              properties:
+                name: { type: string }
+                webhookUrl: { type: string, format: uri }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '400': { $ref: '#/components/responses/Error' }
+  /admin/departments/deliveries:
+    get:
+      tags: [notifications]
+      summary: Department deliveries, optionally for one revision (admin, ops)
+      parameters:
+        - { name: revision, in: query, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /admin/departments/{id}/deliveries/{revision}/retry:
+    post:
+      tags: [notifications]
+      summary: Send a failed delivery again (admin, ops)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: revision, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+        '409': { $ref: '#/components/responses/Error' }
+  /admin/audit/notifications:
+    get:
+      tags: [notifications]
+      summary: Notifications audit (admin, ops)
       responses:
         '200': { $ref: '#/components/responses/Ok' }
 

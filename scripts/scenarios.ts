@@ -35,6 +35,8 @@ const URLS = {
   score: process.env.SCORING_URL ?? 'http://localhost:3003',
   res: process.env.RESULTS_URL ?? 'http://localhost:3004',
   gw: process.env.GATEWAY_URL ?? 'http://localhost:4001',
+  notif: process.env.NOTIFICATIONS_URL ?? 'http://localhost:3005',
+  vendor: process.env.VENDOR_URL ?? 'http://localhost:4002',
 };
 
 if (!Number.isInteger(COUNT) || COUNT < 30 || COUNT > 5000) {
@@ -115,6 +117,8 @@ const alloc = (m: string, p: string, t?: string, b?: unknown) => call(URLS.alloc
 const score = (m: string, p: string, t?: string, b?: unknown) => call(URLS.score, m, p, t, b);
 const results = (m: string, p: string, t?: string, b?: unknown) => call(URLS.res, m, p, t, b);
 const gw = (m: string, p: string, b?: unknown) => call(URLS.gw, m, p, undefined, b);
+const notif = (m: string, p: string, t?: string, b?: unknown) => call(URLS.notif, m, p, t, b);
+const vendor = (m: string, p: string, b?: unknown) => call(URLS.vendor, m, p, undefined, b);
 
 const adminToken = signToken({ sub: 'runner-admin', role: 'admin' }, SECRET);
 const reviewerToken = signToken({ sub: 'runner-reviewer', role: 'reviewer' }, SECRET);
@@ -179,6 +183,8 @@ interface Applicant {
   needsGroundFloor: boolean;
   needsScribe: boolean;
   prefs: [string, string, string];
+  phone?: string;
+  phoneKind?: 'ok' | 'none' | 'bad';
   paymentId?: string;
   seat?: J;
   roll?: string;
@@ -242,6 +248,9 @@ async function preflight(): Promise<void> {
     process.exit(2);
   }
   await gw('POST', '/control/reset');
+  await vendor('POST', '/control/reset');
+  await vendor('PUT', '/control/faults/sms', { perSecond: 12, dropEvery: 19, failEvery: 23, loseResponseEvery: 29, receiptCopies: 2, receiptDelayMs: 50 });
+  await vendor('PUT', '/control/faults/whatsapp', { perSecond: 20, loseResponseEvery: 37, receiptCopies: 2 });
   await setClockOffset(redis, 0);
   say(`seed ${SEED}, ${COUNT} applicants, ${QUESTIONS} questions`);
 }
@@ -259,6 +268,7 @@ async function registerAndPay(): Promise<void> {
     needsGroundFloor: chance(0.06),
     needsScribe: chance(0.04),
     prefs: shuffle(districts).slice(0, 3) as [string, string, string],
+    phoneKind: (index % 17 === 5 ? 'none' : index % 23 === 7 ? 'bad' : 'ok') as 'ok' | 'none' | 'bad',
   }));
   const created = await pmap(draft, 10, async (d) => {
     const res = await reg('POST', '/applicants', undefined, {
@@ -268,6 +278,7 @@ async function registerAndPay(): Promise<void> {
       needsGroundFloor: d.needsGroundFloor,
       needsScribe: d.needsScribe,
       waiverEligible: d.waiver,
+      ...(d.phoneKind === 'none' ? {} : { phone: `${d.phoneKind === 'bad' ? '000' : '98'}${String(1000000 + d.index).padStart(7, '0')}` }),
     });
     return { d, res };
   });
@@ -862,6 +873,119 @@ async function laterChecks(): Promise<void> {
   }
 }
 
+async function notificationChecks(): Promise<void> {
+  phase('Scenario 13: sms then whatsapp through a vendor that limits, drops and fails');
+  const settled = await waitFor('every notification reaches an end state', async () => (await notif('GET', '/admin/notifications/summary', adminToken)).json?.openNotifications === 0, 150000, 1500);
+  const ledger = (await vendor('GET', '/control/ledger')).json;
+  check('the vendor rate limit was hit and handled', ledger.sms.rateLimited > 0, `${ledger.sms.rateLimited} sms and ${ledger.whatsapp.rateLimited} whatsapp requests were answered 429`);
+  check('some responses were lost on the way back and some messages were dropped', ledger.sms.lostResponses > 0 && ledger.sms.dropped > 0, `${ledger.sms.lostResponses} lost answers, ${ledger.sms.dropped} dropped, ${ledger.sms.failed} failed`);
+  check('no message was ever sent twice on the same channel', ledger.sms.maxSendsPerRef <= 1 && ledger.whatsapp.maxSendsPerRef <= 1, `${ledger.sms.distinctRefs} sms and ${ledger.whatsapp.distinctRefs} whatsapp messages`);
+  say(`${ledger.whatsapp.distinctRefs} messages went out on whatsapp after an sms failed or got no receipt`);
+
+  const sample = applicants.filter((a) => a.roll).slice(0, 300);
+  const seen = await pmap(sample, 15, async (a) => {
+    const res = await notif('GET', `/admin/notifications/applicants/${a.id}`, adminToken);
+    const groups = new Map<string, J[]>();
+    for (const n of (res.json?.notifications ?? []) as J[]) {
+      const key = `${n.kind}:${n.ref}`;
+      groups.set(key, [...(groups.get(key) ?? []), n]);
+    }
+    return { a, groups };
+  });
+  const bad = (pred: (a: Applicant, rows: J[]) => boolean, kind: string) =>
+    seen.filter(({ a, groups }) => a.phoneKind === kind && [...groups.values()].some((rows) => !pred(a, rows))).length;
+  const withPhone = seen.filter(({ a }) => a.phoneKind === 'ok');
+  const wrongOk = bad((_a, rows) => rows.some((r) => r.status === 'DELIVERED'), 'ok');
+  check('everyone with a working number got every notice on one of the two channels', wrongOk === 0, `${withPhone.length} candidates checked, ${wrongOk} missed something`);
+  const noMissingKinds = seen.every(({ groups }) => [...groups.keys()].some((k) => k.startsWith('ADMIT_CARD:')) && [...groups.keys()].some((k) => k.startsWith('RESULT:')));
+  check('every candidate with a roll number was told about the admit card and the result', noMissingKinds);
+  const badNumbers = seen.filter(({ a }) => a.phoneKind === 'bad');
+  const wrongBad = bad((_a, rows) => !rows.some((r) => r.status === 'DELIVERED') && rows.some((r) => r.channel === 'WHATSAPP' && r.status === 'FAILED'), 'bad');
+  check('a number the vendor rejects is tried on sms, then whatsapp, and then given up on', wrongBad === 0, `${badNumbers.length} such candidates`);
+  const noPhone = seen.filter(({ a }) => a.phoneKind === 'none');
+  const wrongNone = bad((_a, rows) => rows.every((r) => r.status === 'SKIPPED'), 'none');
+  check('nobody without a phone number is sent anything', wrongNone === 0, `${noPhone.length} such candidates`);
+  const hasEvents = (await redis.xlen('ev.notifications').catch(() => 0)) > 0;
+  check('the notification service publishes its own events', hasEvents);
+  check('the notification run ended with nothing left open', settled);
+  await auditOk('notifications', notif('GET', '/admin/audit/notifications', adminToken));
+}
+
+async function departmentChecks(): Promise<void> {
+  phase('Scenario 14: a corrected revision is pushed to every department, in order, once');
+  const base = URLS.vendor;
+  const ids = ['dept-a', 'dept-b', 'dept-c'];
+  await vendor('PUT', '/control/departments/dept-b', { mode: 'lose_first' });
+  await vendor('PUT', '/control/departments/dept-c', { mode: 'down' });
+  for (const id of ids) {
+    const res = await notif('PUT', `/admin/departments/${id}`, adminToken, { name: `Department ${id}`, webhookUrl: `${base}/departments/${id}/revisions` });
+    if (res.status !== 200) {
+      throw new Error(`could not register ${id}: ${res.status} ${JSON.stringify(res.json)}`);
+    }
+  }
+  const deliveries = async (revision?: number): Promise<J[]> => ((await notif('GET', `/admin/departments/deliveries${revision ? `?revision=${revision}` : ''}`, adminToken)).json?.deliveries ?? []) as J[];
+  const statusOf = (rows: J[], id: string, revision: number): string | undefined => rows.find((r) => r.departmentId === id && r.revision === revision)?.status;
+  await waitFor('departments a and b receive revision 1 and department c is still being retried', async () => {
+    const rows = await deliveries(1);
+    return statusOf(rows, 'dept-a', 1) === 'DELIVERED' && statusOf(rows, 'dept-b', 1) === 'DELIVERED' && (rows.find((r) => r.departmentId === 'dept-c')?.attempts ?? 0) >= 2;
+  }, 60000, 500);
+
+  const offset = Number((await redis.get('clock:offset_ms')) ?? '0');
+  const now = new Date(Date.now() + offset);
+  const publishAt = new Date(now.getTime() + 120000);
+  const staged = await results('POST', '/admin/results/revisions', adminToken, { publishAt: publishAt.toISOString(), reason: 'corrected revision after the key challenge', rebuildOf: 1 });
+  check('a corrected revision is staged as a rebuild of revision 1', staged.status === 201, `status ${staged.status} ${staged.status === 201 ? '' : JSON.stringify(staged.json)}`);
+  await setClockTo(redis, new Date(publishAt.getTime() + 1000));
+  await waitFor('revision 2 reaches departments a and b', async () => {
+    const rows = await deliveries(2);
+    return statusOf(rows, 'dept-a', 2) === 'DELIVERED' && statusOf(rows, 'dept-b', 2) === 'DELIVERED';
+  }, 60000, 500);
+  const all = await deliveries();
+  check('the old revision is dropped for the department that was down', statusOf(all, 'dept-c', 1) === 'SUPERSEDED', `revision 1 is ${statusOf(all, 'dept-c', 1)}`);
+  check('the corrected revision waits for that department', ['PENDING', 'SENDING'].includes(statusOf(all, 'dept-c', 2) ?? ''), `revision 2 is ${statusOf(all, 'dept-c', 2)}`);
+
+  await vendor('PUT', '/control/departments/dept-c', { mode: 'ok' });
+  await waitFor('department c receives the corrected revision once it is back', async () => statusOf(await deliveries(2), 'dept-c', 2) === 'DELIVERED', 60000, 500);
+  const ledger = (await vendor('GET', '/control/ledger')).json.departments as Record<string, J>;
+  const order = (id: string): number[] => (ledger[id]?.accepted ?? []).map((r: J) => r.revision);
+  check('departments a and b got revision 1 and then revision 2', JSON.stringify(order('dept-a')) === '[1,2]' && JSON.stringify(order('dept-b')) === '[1,2]', `${order('dept-a')} / ${order('dept-b')}`);
+  check('department c only ever got the corrected revision', JSON.stringify(order('dept-c')) === '[2]', `${order('dept-c')}`);
+  check('a lost answer was retried and the department still counted it once', (ledger['dept-b']?.lostResponses ?? 0) >= 1 && (ledger['dept-b']?.duplicates ?? 0) >= 1 && order('dept-b').length === 2, `${ledger['dept-b']?.lostResponses} lost, ${ledger['dept-b']?.duplicates} repeats`);
+  check('no department ever received an older revision after a newer one', ids.every((id) => order(id).every((r, i, list) => i === 0 || (list[i - 1] as number) < r)));
+  check('every department request was signed', ids.every((id) => (ledger[id]?.badSignature ?? 0) === 0));
+  await auditOk('notifications and department pushes', notif('GET', '/admin/audit/notifications', adminToken));
+}
+
+async function lateAttendance(): Promise<void> {
+  phase('Scenario 15: attendance scanned offline arrives hours late and twice');
+  const seated = applicants.filter((a) => a.roll && a.seat?.centreId).slice(0, 41);
+  const hubToken = signToken({ sub: 'hub-late', role: 'hub' }, SECRET);
+  const scannedAt = new Date(Date.now() - 3.5 * 3600 * 1000).toISOString();
+  const good = seated.slice(0, 40).map((a, i) => ({ recordId: `att-${SEED}-${i}`, rollNo: a.roll as string, centreId: a.seat.centreId as string, scannedAt }));
+  const stray = seated[40];
+  const otherCentre = centres.find((c) => c.id !== stray?.seat?.centreId)?.id ?? 'D1-A';
+  const records = [
+    ...good,
+    ...(stray ? [{ recordId: `att-${SEED}-wrong`, rollNo: stray.roll as string, centreId: otherCentre, scannedAt }] : []),
+    { recordId: `att-${SEED}-unknown`, rollNo: `PH269${String(Date.now() % 1000000).padStart(6, '0')}`, centreId: 'D1-A', scannedAt },
+  ];
+  const before = await Promise.all(seated.slice(0, 10).map(async (a) => JSON.stringify((await alloc('GET', `/applicants/${a.id}/seat`, adminToken)).json)));
+  const first = await alloc('POST', '/hubs/hub-late/attendance', hubToken, { batchId: `late-${SEED}`, records });
+  check('a batch scanned hours ago is accepted and every record keeps its scan time', first.status === 200 && first.json?.recorded === records.length && first.json?.late === records.length, JSON.stringify(first.json).slice(0, 200));
+  check('a record for the wrong centre and one for an unknown roll are stored and flagged', first.json?.flagged === (stray ? 2 : 1), `${first.json?.flagged} flagged`);
+  const again = await alloc('POST', '/hubs/hub-late/attendance', hubToken, { batchId: `late-${SEED}`, records });
+  check('the same batch sent again adds nothing', again.status === 200 && again.json?.recorded === 0 && again.json?.duplicates === records.length, JSON.stringify(again.json).slice(0, 200));
+  const reused = await alloc('POST', '/hubs/hub-late/attendance', hubToken, { batchId: `late-${SEED}-b`, records: [{ ...(good[0] as object), rollNo: good[1]?.rollNo }] });
+  check('a record id reused for another roll number is reported, not stored', reused.status === 200 && reused.json?.conflicts === 1 && reused.json?.recorded === 0, JSON.stringify(reused.json).slice(0, 200));
+  const summary = await alloc('GET', '/admin/attendance/summary', adminToken);
+  check('the summary counts present and absent per centre and shift', summary.status === 200 && summary.json?.records === records.length && summary.json?.present >= good.length && summary.json?.absent === summary.json?.allocated - summary.json?.present, `${summary.json?.present} present, ${summary.json?.absent} absent`);
+  const conflicts = await alloc('GET', '/admin/attendance/conflicts', adminToken);
+  check('the flagged records can be listed for follow up', conflicts.status === 200 && (conflicts.json?.flagged ?? []).length === (stray ? 2 : 1));
+  const after = await Promise.all(seated.slice(0, 10).map(async (a) => JSON.stringify((await alloc('GET', `/applicants/${a.id}/seat`, adminToken)).json)));
+  check('late attendance never moves a seat', before.every((s, i) => s === after[i]));
+  await auditOk('attendance', alloc('GET', '/admin/audit/attendance', adminToken));
+}
+
 async function main(): Promise<void> {
   const started = Date.now();
   console.log('ParikshaHub scenario runner');
@@ -874,6 +998,9 @@ async function main(): Promise<void> {
   await publish();
   await objectionsAndRefunds();
   await laterChecks();
+  await lateAttendance();
+  await departmentChecks();
+  await notificationChecks();
   phase('Final audits');
   await auditOk('fees', reg('GET', '/admin/audit/fees', adminToken));
   await auditOk('allocation', alloc('GET', '/admin/audit/allocation', adminToken));
@@ -881,6 +1008,8 @@ async function main(): Promise<void> {
   await auditOk('scans', score('GET', '/admin/audit/scans', adminToken));
   await auditOk('scoring', score('GET', '/admin/audit/scoring', adminToken));
   await auditOk('results', results('GET', '/admin/audit/results', adminToken));
+  await auditOk('attendance', alloc('GET', '/admin/audit/attendance', adminToken));
+  await auditOk('notifications', notif('GET', '/admin/audit/notifications', adminToken));
   await setClockOffset(redis, 0);
   await redis.quit();
   const failed = checks.filter((c) => !c.ok);

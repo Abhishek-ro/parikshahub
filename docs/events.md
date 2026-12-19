@@ -37,10 +37,11 @@ Every event, every service:
 
 | Stream | Producer | Consumer groups |
 |---|---|---|
-| `ev.registration` | registration | allocation, scoring, results |
-| `ev.allocation` | allocation | scoring |
+| `ev.registration` | registration | allocation, scoring, results, notifications |
+| `ev.allocation` | allocation | scoring, notifications |
 | `ev.scoring` | scoring | registration, results |
-| `ev.results` | results | nobody yet (for departments) |
+| `ev.results` | results | notifications |
+| `ev.notifications` | notifications | nobody yet (alerts) |
 
 ## Catalogue
 
@@ -55,9 +56,9 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | `FeePaid` | applicantId | applicantId, paymentId, amountPaise | None |
 | `PaymentFailed` | applicantId | applicantId, paymentId, purpose | None |
 | `PaymentDisputed` | applicantId | applicantId, paymentId, purpose | None. Needs a person (admin resolves it). |
-| `ApplicationCompleted` | applicantId | applicantId, fullName, dateOfBirth, districtPreferences[3], needsGroundFloor, needsScribe, appliedAt, feeStatus (PAID or WAIVED) | allocation builds its own copy of the applicant. results keeps only the date of birth. |
+| `ApplicationCompleted` | applicantId | applicantId, fullName, dateOfBirth, districtPreferences[3], needsGroundFloor, needsScribe, appliedAt, feeStatus (PAID or WAIVED), phone (or null) | allocation builds its own copy of the applicant. results keeps only the date of birth. notifications keeps name and phone. |
 | `ObjectionFeePaid` | objectionId | applicantId, objectionId, paymentId, amountPaise | scoring moves the objection to PAID |
-| `RefundIssued` | objectionId | refundId, objectionId, applicantId, paymentId, amountPaise | None |
+| `RefundIssued` | objectionId | refundId, objectionId, applicantId, paymentId, amountPaise | notifications sends a refund notice |
 | `RefundFailed` | objectionId | same as RefundIssued | None. This is the alert for a person. |
 
 ### allocation
@@ -68,7 +69,8 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | `ApplicantUnallocated` | applicantId | applicantId, runId, reason (NO_SEAT_AVAILABLE), replacesCentreId | None |
 | `AllocationRunCompleted` | runId | runId, seq, kind (FULL or CANCELLATION), centreId, scope, assigned, unallocated, inputHash | None |
 | `CentreCancelled` | centreId | centreId, affectedApplicants | None |
-| `AdmitCardIssued` | applicantId | applicantId, version, rollNo, centreId, centreName, district, shift, reason | scoring keeps (roll number, shift, newest card version) so it knows who a sheet belongs to |
+| `AdmitCardIssued` | applicantId | applicantId, version, rollNo, centreId, centreName, district, shift, reason | scoring keeps (roll number, shift, newest card version) so it knows who a sheet belongs to. notifications keeps the roll number and sends an admit card notice. |
+| `AttendanceRecorded` | recordId | recordId, rollNo, applicantId, centreId (claimed), seatCentreId, shift, scannedAt, receivedAt, late, flag (UNKNOWN_ROLL, NO_SEAT, WRONG_CENTRE or null), hubId | None |
 
 ### scoring
 
@@ -94,7 +96,15 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | Event | aggregateId | Payload | Used by |
 |---|---|---|---|
 | `ResultsStaged` | revision | revision, normalisationVersion, candidates, publishAt, reason | None |
-| `ResultsPublished` | revision | revision, normalisationVersion, candidates, publishAt | None. Written once, by whichever announcer loop updates `announced_at` first. |
+| `ResultsPublished` | revision | revision, normalisationVersion, candidates, publishAt, reason, supersedes (the previous revision or null) | notifications sends a result notice to every candidate with a roll number and queues the push to every department. Written once, by whichever announcer loop updates `announced_at` first. |
+
+### notifications
+
+| Event | aggregateId | Payload | Used by |
+|---|---|---|---|
+| `NotificationGaveUp` | applicantId | applicantId, kind, ref, reason | None. SMS and WhatsApp both failed. This is the alert for a person to call someone. |
+| `DepartmentNoticeDelivered` | departmentId:revision | departmentId, revision, attempts, error (null) | None |
+| `DepartmentNoticeFailed` | departmentId:revision | departmentId, revision, attempts, error | None. The alert for a department that refused a notice or stayed down. |
 
 ## Versions
 

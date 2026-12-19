@@ -10,6 +10,8 @@ const ENTRYPOINTS = new Set([
   'services/scoring/scoreWorker',
   'services/results/server',
   'services/results/worker',
+  'services/notifications/server',
+  'services/notifications/worker',
   'simulators/main',
 ]);
 
