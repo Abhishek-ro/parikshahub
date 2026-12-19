@@ -29,6 +29,24 @@ export class MemoryObjectStore implements ObjectStore {
   async ensureReady(): Promise<void> {}
 }
 
+const RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (err) {
+      const code = (err as { code?: string }).code ?? '';
+      if (attempt >= 25 || !RETRY_CODES.has(code)) {
+        await fs.rm(from, { force: true }).catch(() => undefined);
+        throw err;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 4 + attempt * 4));
+    }
+  }
+}
+
 export class FsObjectStore implements ObjectStore {
   constructor(private readonly dir: string) {}
 
@@ -41,7 +59,7 @@ export class FsObjectStore implements ObjectStore {
     await fs.mkdir(path.dirname(target), { recursive: true });
     const temp = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     await fs.writeFile(temp, body);
-    await fs.rename(temp, target);
+    await renameWithRetry(temp, target);
   }
 
   async get(key: string): Promise<Buffer | null> {

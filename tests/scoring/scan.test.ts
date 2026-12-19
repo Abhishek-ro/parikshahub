@@ -169,6 +169,7 @@ describe('scenario 7: hub upload, resume and duplicate batches', () => {
     await hub.openBatch('B-400', 1);
     const bytes = sheet(1);
     const results = await Promise.all(Array.from({ length: 20 }, () => hub.putSheet('B-400', 1, bytes)));
+    expect(results.filter((r) => r.status !== 200 && r.status !== 201).map((r) => [r.status, r.json])).toEqual([]);
     expect(results.filter((r) => r.status === 201)).toHaveLength(1);
     expect(results.filter((r) => r.status === 200)).toHaveLength(19);
     const rows = await h.pool.query('SELECT count(*)::int AS n FROM sheets');
