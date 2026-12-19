@@ -3,7 +3,8 @@ import type { Pool } from '../../common/db.js';
 import type { Logger } from '../../common/logger.js';
 import type { ObjectStore } from '../../common/objectStore.js';
 import { buildApi } from './api.js';
-import type { ScanConfig, ScoringConfig } from './config.js';
+import type { MarkConfig, ScanConfig, ScoringConfig } from './config.js';
+import { MarkService } from './marking.js';
 import { ScanService, type ScanQueue } from './scan.js';
 
 export function createScoring(deps: {
@@ -13,6 +14,7 @@ export function createScoring(deps: {
   config: ScoringConfig;
   store: ObjectStore;
   scanConfig: ScanConfig;
+  markConfig: MarkConfig;
   queue: ScanQueue;
 }) {
   const scan = new ScanService({
@@ -23,6 +25,12 @@ export function createScoring(deps: {
     config: deps.scanConfig,
     queue: deps.queue,
   });
-  const app = buildApi({ config: deps.config, logger: deps.logger }, scan);
-  return { app, scan };
+  const marks = new MarkService({
+    pool: deps.pool,
+    clock: deps.clock,
+    logger: deps.logger,
+    config: deps.markConfig,
+  });
+  const app = buildApi({ config: deps.config, logger: deps.logger }, scan, marks);
+  return { app, scan, marks };
 }

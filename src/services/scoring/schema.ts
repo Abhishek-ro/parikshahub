@@ -1,11 +1,15 @@
 import { sql } from 'drizzle-orm';
 import {
   bigserial,
+  boolean,
   check,
+  foreignKey,
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -97,5 +101,170 @@ export const reviewItems = pgTable(
       'review_items_reason',
       sql`${t.reason} in ('ROLL_UNREADABLE', 'UNKNOWN_ROLL', 'SMUDGED_MARKS', 'CONFLICT')`,
     ),
+  ],
+);
+
+export const keyVersions = pgTable(
+  'key_versions',
+  {
+    version: integer('version').primaryKey(),
+    kind: text('kind').notNull(),
+    reason: text('reason').notNull(),
+    createdBy: text('created_by').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [check('key_versions_kind', sql`${t.kind} in ('INITIAL', 'REVISION')`)],
+);
+
+export const keyShifts = pgTable(
+  'key_shifts',
+  {
+    version: integer('version')
+      .notNull()
+      .references(() => keyVersions.version),
+    shift: integer('shift').notNull(),
+    questionCount: integer('question_count').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.version, t.shift] })],
+);
+
+export const answerKeys = pgTable(
+  'answer_keys',
+  {
+    version: integer('version').notNull(),
+    shift: integer('shift').notNull(),
+    questionNo: integer('question_no').notNull(),
+    answer: text('answer'),
+    dropped: boolean('dropped').notNull().default(false),
+  },
+  (t) => [
+    primaryKey({ columns: [t.version, t.shift, t.questionNo] }),
+    foreignKey({ columns: [t.version, t.shift], foreignColumns: [keyShifts.version, keyShifts.shift] }),
+    check('answer_keys_answer', sql`(${t.dropped} and ${t.answer} is null) or (not ${t.dropped} and ${t.answer} in ('A', 'B', 'C', 'D'))`),
+    check('answer_keys_question', sql`${t.questionNo} >= 1`),
+  ],
+);
+
+export const scores = pgTable(
+  'scores',
+  {
+    sheetId: uuid('sheet_id')
+      .notNull()
+      .references(() => sheets.id),
+    keyVersion: integer('key_version').notNull(),
+    shift: integer('shift').notNull(),
+    quarters: integer('quarters').notNull(),
+    correct: integer('correct').notNull(),
+    wrong: integer('wrong').notNull(),
+    blank: integer('blank').notNull(),
+    dropped: integer('dropped').notNull(),
+    awards: jsonb('awards').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sheetId, t.keyVersion] }),
+    foreignKey({ columns: [t.keyVersion, t.shift], foreignColumns: [keyShifts.version, keyShifts.shift] }),
+    check('scores_quarters', sql`${t.quarters} = 4 * ${t.correct} - ${t.wrong} + 4 * ${t.dropped}`),
+    check('scores_counts', sql`${t.correct} >= 0 and ${t.wrong} >= 0 and ${t.blank} >= 0 and ${t.dropped} >= 0`),
+  ],
+);
+
+export const scoreChanges = pgTable(
+  'score_changes',
+  {
+    sheetId: uuid('sheet_id').notNull(),
+    toVersion: integer('to_version').notNull(),
+    questionNo: integer('question_no').notNull(),
+    fromVersion: integer('from_version').notNull(),
+    beforeQuarters: integer('before_quarters').notNull(),
+    afterQuarters: integer('after_quarters').notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.sheetId, t.toVersion, t.questionNo] }),
+    foreignKey({ columns: [t.sheetId, t.toVersion], foreignColumns: [scores.sheetId, scores.keyVersion] }),
+  ],
+);
+
+export const scoreFailures = pgTable(
+  'score_failures',
+  {
+    sheetId: uuid('sheet_id')
+      .notNull()
+      .references(() => sheets.id),
+    keyVersion: integer('key_version').notNull(),
+    reason: text('reason').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.sheetId, t.keyVersion] })],
+);
+
+export const revisionRuns = pgTable(
+  'revision_runs',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    kind: text('kind').notNull(),
+    keyVersion: integer('key_version').notNull(),
+    shifts: jsonb('shifts').notNull(),
+    status: text('status').notNull().default('RESCORING'),
+    detail: text('detail'),
+    normalisationVersion: integer('normalisation_version'),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex('revision_runs_one_per_key').on(t.keyVersion).where(sql`${t.kind} = 'KEY_REVISION'`),
+    index('revision_runs_open_idx').on(t.createdAt).where(sql`${t.status} <> 'DONE'`),
+    check('revision_runs_kind', sql`${t.kind} in ('KEY_REVISION', 'REFRESH')`),
+    check(
+      'revision_runs_status',
+      sql`${t.status} in ('RESCORING', 'WAITING_FOR_SHEETS', 'DONE', 'FAILED')`,
+    ),
+  ],
+);
+
+export const normalisationVersions = pgTable('normalisation_versions', {
+  version: integer('version').primaryKey(),
+  formula: text('formula').notNull(),
+  inputsHash: text('inputs_hash').notNull(),
+  keyVersions: jsonb('key_versions').notNull(),
+  candidates: integer('candidates').notNull(),
+  overallMean: numeric('overall_mean').notNull(),
+  overallSd: numeric('overall_sd').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const shiftStats = pgTable(
+  'shift_stats',
+  {
+    normVersion: integer('norm_version')
+      .notNull()
+      .references(() => normalisationVersions.version),
+    shift: integer('shift').notNull(),
+    candidates: integer('candidates').notNull(),
+    mean: numeric('mean').notNull(),
+    sd: numeric('sd').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.normVersion, t.shift] })],
+);
+
+export const normalisedScores = pgTable(
+  'normalised_scores',
+  {
+    normVersion: integer('norm_version')
+      .notNull()
+      .references(() => normalisationVersions.version),
+    sheetId: uuid('sheet_id').notNull(),
+    rollNo: text('roll_no').notNull(),
+    shift: integer('shift').notNull(),
+    keyVersion: integer('key_version').notNull(),
+    rawQuarters: integer('raw_quarters').notNull(),
+    normalised: numeric('normalised', { precision: 12, scale: 2 }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.normVersion, t.sheetId] }),
+    foreignKey({ columns: [t.sheetId, t.keyVersion], foreignColumns: [scores.sheetId, scores.keyVersion] }),
+    index('normalised_scores_roll_idx').on(t.rollNo),
   ],
 );

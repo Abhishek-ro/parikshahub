@@ -41,3 +41,24 @@ export function loadScanConfig(): ScanConfig {
     crashAfter: crash > 0 ? crash : null,
   };
 }
+
+export interface MarkConfig {
+  batchSize: number;
+  lanes: number;
+  pollMs: number;
+  runPollMs: number;
+  maxRunAttempts: number;
+  crashAfter: number | null;
+}
+
+export function loadMarkConfig(): MarkConfig {
+  const crash = envInt('SCORE_CRASH_AFTER', 0);
+  return {
+    batchSize: envInt('SCORE_BATCH_SIZE', 500),
+    lanes: envInt('SCORE_LANES', 2),
+    pollMs: envInt('SCORE_POLL_MS', 300),
+    runPollMs: envInt('SCORE_RUN_POLL_MS', 500),
+    maxRunAttempts: envInt('SCORE_RUN_ATTEMPTS', 5),
+    crashAfter: crash > 0 ? crash : null,
+  };
+}

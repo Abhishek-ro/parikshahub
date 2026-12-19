@@ -6,8 +6,15 @@ import { createPool, type Pool } from '../../src/common/db.js';
 import { buildEnvelope } from '../../src/common/events.js';
 import { createLogger } from '../../src/common/logger.js';
 import type { ObjectStore } from '../../src/common/objectStore.js';
-import { loadConfig, loadScanConfig, type ScanConfig } from '../../src/services/scoring/config.js';
+import {
+  loadConfig,
+  loadMarkConfig,
+  loadScanConfig,
+  type MarkConfig,
+  type ScanConfig,
+} from '../../src/services/scoring/config.js';
 import { createScoring } from '../../src/services/scoring/index.js';
+import type { MarkService } from '../../src/services/scoring/marking.js';
 import { createScanQueue, type ScanService } from '../../src/services/scoring/scan.js';
 import { HubClient } from '../../src/simulators/hub.js';
 import { scoringTestDbUrl } from '../setup/env.js';
@@ -20,7 +27,9 @@ export interface ApiResult {
 export interface ScoringHarness {
   pool: Pool;
   scan: ScanService;
+  marks: MarkService;
   scanConfig: ScanConfig;
+  markConfig: MarkConfig;
   store: ObjectStore;
   queuePrefix: string;
   url: string;
@@ -39,6 +48,7 @@ export interface ScoringHarness {
 export interface HarnessOptions {
   store: ObjectStore;
   scanConfig?: Partial<ScanConfig>;
+  markConfig?: Partial<MarkConfig>;
 }
 
 export function rollOf(n: number): string {
@@ -57,17 +67,25 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
     requeueAfterMs: 0,
     ...options.scanConfig,
   };
+  const markConfig: MarkConfig = {
+    ...loadMarkConfig(),
+    batchSize: 50,
+    pollMs: 30,
+    runPollMs: 50,
+    ...options.markConfig,
+  };
   const queue = createScanQueue(scanConfig);
   const pool = createPool(scoringTestDbUrl(), 20);
   const clock: Clock = { now: () => new Date() };
   const logger = createLogger('test');
-  const { app, scan } = createScoring({
+  const { app, scan, marks } = createScoring({
     pool,
     clock,
     logger,
     config,
     store: options.store,
     scanConfig,
+    markConfig,
     queue,
   });
   const server = app.listen(0, '127.0.0.1');
@@ -96,14 +114,16 @@ export async function startScoringHarness(options: HarnessOptions): Promise<Scor
   return {
     pool,
     scan,
+    marks,
     scanConfig,
+    markConfig,
     store: options.store,
     queuePrefix,
     url,
     jwtSecret: config.jwtSecret,
     async resetState() {
       await pool.query(
-        'TRUNCATE review_items, sheet_duplicates, sheets, scan_batches, candidates, outbox, inbox CASCADE',
+        'TRUNCATE normalised_scores, shift_stats, normalisation_versions, revision_runs, score_failures, score_changes, scores, answer_keys, key_shifts, key_versions, review_items, sheet_duplicates, sheets, scan_batches, candidates, outbox, inbox CASCADE',
       );
     },
     api: (method, path, opts = {}) => request(method, path, opts.token, opts.body),

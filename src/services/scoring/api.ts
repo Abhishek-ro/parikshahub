@@ -4,6 +4,7 @@ import { authenticate, requireRole } from '../../common/auth.js';
 import { createApp, errorHandler, HttpError } from '../../common/http.js';
 import type { Logger } from '../../common/logger.js';
 import type { ScoringConfig } from './config.js';
+import { initialKeySchema, revisionSchema, type MarkService } from './marking.js';
 import { manualReadingSchema, type ScanService } from './scan.js';
 
 const refSchema = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/);
@@ -26,7 +27,7 @@ function hubAccess(req: Request, res: Response, next: NextFunction): void {
   res.status(403).json({ error: 'forbidden' });
 }
 
-export function buildApi(deps: { config: ScoringConfig; logger: Logger }, scan: ScanService) {
+export function buildApi(deps: { config: ScoringConfig; logger: Logger }, scan: ScanService, marks: MarkService) {
   const app = createApp('scoring');
   const auth = authenticate(deps.config.jwtSecret);
 
@@ -87,6 +88,45 @@ export function buildApi(deps: { config: ScoringConfig; logger: Logger }, scan: 
 
   app.get('/admin/audit/scans', auth, requireRole('admin', 'ops'), async (_req, res) => {
     res.json(await scan.audit());
+  });
+
+  app.post('/admin/keys/initial', auth, requireRole('admin'), async (req, res) => {
+    const input = initialKeySchema.parse(req.body);
+    res.status(201).json(await marks.createInitialKey(req.auth?.sub ?? 'unknown', input));
+  });
+
+  app.post('/admin/keys/revisions', auth, requireRole('admin'), async (req, res) => {
+    const input = revisionSchema.parse(req.body);
+    res.status(201).json(await marks.createRevision(req.auth?.sub ?? 'unknown', input));
+  });
+
+  app.get('/admin/keys', auth, requireRole('admin', 'reviewer', 'ops'), async (_req, res) => {
+    res.json(await marks.listKeys());
+  });
+
+  app.get('/admin/revisions', auth, requireRole('admin', 'ops'), async (_req, res) => {
+    res.json(await marks.listRuns());
+  });
+
+  app.post('/admin/normalisations', auth, requireRole('admin'), async (_req, res) => {
+    res.status(202).json(await marks.requestRefresh());
+  });
+
+  app.get('/admin/normalisations/latest', auth, requireRole('admin', 'ops'), async (_req, res) => {
+    res.json(await marks.latestNormalisation());
+  });
+
+  app.get('/admin/sheets/:id/scores', auth, requireRole('admin', 'reviewer'), async (req, res) => {
+    res.json(await marks.sheetScores(z.uuid().parse(req.params.id)));
+  });
+
+  app.post('/admin/sheets/:id/reject', auth, requireRole('admin', 'reviewer'), async (req, res) => {
+    const input = z.object({ reason: z.string().min(3).max(500) }).parse(req.body);
+    res.json(await marks.rejectSheet(z.uuid().parse(req.params.id), req.auth?.sub ?? 'unknown', input.reason));
+  });
+
+  app.get('/admin/audit/scoring', auth, requireRole('admin', 'ops'), async (_req, res) => {
+    res.json(await marks.audit());
   });
 
   app.use(errorHandler(deps.logger));
