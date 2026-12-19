@@ -107,9 +107,11 @@ const redis = createRedis(redisUrl());
 const checks: { name: string; ok: boolean; detail: string }[] = [];
 let phaseNo = 0;
 
+const runStarted = Date.now();
+
 function phase(title: string): void {
   phaseNo += 1;
-  console.log(`\n== ${phaseNo}. ${title}`);
+  console.log(`\n== ${phaseNo}. ${title}  [${Math.round((Date.now() - runStarted) / 1000)} s]`);
 }
 
 function say(text: string): void {
@@ -398,9 +400,26 @@ async function admitCards(): Promise<void> {
   const downloads = await pmap(sample, 10, async (a) => (await alloc('GET', `/applicants/${a.id}/admit-card/download`, a.token)).status);
   check('downloads while cards are being made answer 200 or "still generating", never an error', downloads.every((s) => s === 200 || s === 202), downloads.filter((s) => s === 200).length + ' ready, ' + downloads.filter((s) => s === 202).length + ' generating');
 
-  const urgent = shuffle(seated).slice(0, 2);
+  const urgent: Applicant[] = [];
+  await waitFor('two candidates already hold a first card', async () => {
+    const order = shuffle(seated);
+    for (const a of order) {
+      if (urgent.length >= 2) {
+        break;
+      }
+      if (urgent.includes(a)) {
+        continue;
+      }
+      const state = (await alloc('GET', `/applicants/${a.id}/admit-card`, a.token)).json;
+      if (state?.status === 'READY') {
+        urgent.push(a);
+      }
+    }
+    return urgent.length >= 2;
+  }, 120000, 500);
   await pmap(urgent, 2, async (a) => {
-    await alloc('POST', `/applicants/${a.id}/admit-card/reissue`, a.token, { reason: 'PHOTO_UPDATE' });
+    const res = await alloc('POST', `/applicants/${a.id}/admit-card/reissue`, a.token, { reason: 'PHOTO_UPDATE' });
+    check(`reissue for ${a.id.slice(0, 8)} accepted and makes one new version`, res.status === 202 && res.json?.newVersions === 1, `status ${res.status}`);
   });
   await waitFor('bulk admit cards finish', async () => {
     const progress = (await alloc('GET', `/admin/admit-cards/batches/${batchId}`, adminToken)).json;
@@ -520,9 +539,18 @@ async function scans(): Promise<void> {
     return summary.REVIEW === 0 && summary.RECEIVED === 0;
   }, 60000, 800);
   check('after review every sheet except the corrupt files is read', summary.READ === normal.length + expectedReview.length && summary.QUARANTINED === expectedCorrupt.length);
-  for (const a of expectedCorrupt) {
-    a.kind = 'corrupt';
-  }
+  const rejects = await pmap(expectedCorrupt, 4, async (a) => {
+    const at = hub3.indexOf(a);
+    const found = await client('hub-3').putSheet(`hub-3-run-${SEED}`, at + 1, s3[at] as Buffer);
+    const sheetId = found.json?.sheetId as string | undefined;
+    if (!sheetId) {
+      return 0;
+    }
+    return (await score('POST', `/admin/sheets/${sheetId}/reject`, reviewerToken, { reason: 'file is not a scanned answer sheet' })).status;
+  });
+  check('each corrupt file is rejected by a reviewer so it stops blocking publication', rejects.every((status) => status === 200), `${rejects.length} corrupt files`);
+  summary = (await score('GET', '/admin/scans/summary', adminToken)).json;
+  check('nothing is left in quarantine', summary.QUARANTINED === 0 && summary.REJECTED === expectedCorrupt.length, `${summary.REJECTED} rejected`);
   await auditOk('scans', score('GET', '/admin/audit/scans', adminToken));
 }
 
@@ -599,10 +627,18 @@ async function marking(): Promise<void> {
     shifts: SHIFTS.map((shift) => ({ shift, answers: (keys[shift] as { answer: string }[]).map((k) => k.answer) })),
   });
   check('initial key accepted', initial.status === 201, JSON.stringify(initial.json?.version ?? initial.json));
-  await waitFor('every sheet is scored against the first key', async () => {
+  let polls = 0;
+  const scoredFirst = await waitFor('every sheet is scored against the first key', async () => {
     const audit = (await score('GET', '/admin/audit/scoring', adminToken)).json;
+    polls += 1;
+    if (polls % 10 === 0) {
+      say(`waiting: ${audit?.pendingScoring} sheets not scored yet, ${audit?.openRuns} runs open, ${audit?.failedRuns} failed`);
+    }
     return audit?.pendingScoring === 0 && audit?.openRuns === 0;
   }, 150000, 1000);
+  if (!scoredFirst) {
+    say(`scoring audit at the time: ${JSON.stringify((await score('GET', '/admin/audit/scoring', adminToken)).json)}`);
+  }
 
   const changes: J[] = [];
   const touch = (shift: number, question: number, dropped: boolean) => {
@@ -678,16 +714,18 @@ async function publish(): Promise<void> {
 async function objectionsAndRefunds(): Promise<void> {
   phase('Scenario 9: objections, fees, one ruling each, and a refund exactly once');
   const pool = shuffle(published).slice(0, Math.max(6, Math.floor(published.length * 0.15)));
-  const raised: { e: Expected; id: string; paymentId?: string }[] = [];
+  const raised: { e: Expected; id: string; questionNo: number; paymentId?: string }[] = [];
   await pmap(pool, 8, async (e) => {
-    const res = await score('POST', '/objections', e.a.token, { questionNo: 1 + int(QUESTIONS), reason: 'my answer matches the printed solution' });
-    if (res.status === 201 || res.status === 200) {
-      raised.push({ e, id: res.json.id });
+    const questionNo = 1 + int(QUESTIONS);
+    const res = await score('POST', '/objections', e.a.token, { questionNo, reason: 'my answer matches the printed solution' });
+    if (res.status === 201) {
+      raised.push({ e, id: res.json.id, questionNo });
     }
   });
   check('every objection was recorded', raised.length === pool.length, `${raised.length} raised`);
-  const twice = await score('POST', '/objections', (raised[0] as { e: Expected }).e.a.token, { questionNo: 1, reason: 'again' });
-  say(`a second objection on a question already objected to answers ${twice.status}`);
+  const first = raised[0] as (typeof raised)[number];
+  const twice = await score('POST', '/objections', first.e.a.token, { questionNo: first.questionNo, reason: 'my answer matches the printed solution' });
+  check('raising the same objection again returns the existing one', twice.status === 200 && twice.json?.id === first.id, `status ${twice.status}`);
 
   const half = Math.floor(raised.length / 2);
   const groups = [
@@ -697,10 +735,16 @@ async function objectionsAndRefunds(): Promise<void> {
   for (const group of groups) {
     await setFaults(group.faults);
     await pmap(group.members, 8, async (o) => {
-      const res = await reg('POST', `/objections/${o.id}/fee-payment`, o.e.a.token);
-      o.paymentId = res.json?.paymentId;
-      if (o.paymentId) {
-        await payAtGateway(o.paymentId, 'SUCCEEDED');
+      const started = await waitFor(`fee payment for objection ${o.id.slice(0, 8)} can start`, async () => {
+        const res = await reg('POST', `/objections/${o.id}/fee-payment`, o.e.a.token);
+        if ((res.status === 200 || res.status === 202) && res.json?.paymentId) {
+          o.paymentId = res.json.paymentId;
+          return true;
+        }
+        return false;
+      }, 30000, 400);
+      if (started) {
+        await payAtGateway(o.paymentId as string, 'SUCCEEDED');
       }
     });
     await setFaults({});
@@ -728,7 +772,6 @@ async function objectionsAndRefunds(): Promise<void> {
       check(`the opposite ruling on ${o.id} is refused`, false, `status ${opposite.status}`);
     }
   });
-  const failedBefore = checks.filter((c) => !c.ok).length;
   say('rulings sent twice at once, then the opposite ruling tried on each');
   await sleep(7000);
   await setFaults({});
@@ -745,7 +788,6 @@ async function objectionsAndRefunds(): Promise<void> {
   check('the gateway refunded each upheld fee exactly once', upheld.every(({ o }) => ledger.refunds[o.paymentId as string] === 1));
   check('the gateway refunded the full fee each time', upheld.every(({ o }) => ledger.refundedPaise[o.paymentId as string] === 10000));
   check('the gateway refunded nothing for rejected objections', rejected.every(({ o }) => ledger.refunds[o.paymentId as string] === undefined));
-  check('no ruling anywhere was recorded twice or contradicted', failedBefore === checks.filter((c) => !c.ok).length);
   await auditOk('refunds', reg('GET', '/admin/audit/refunds', adminToken));
   await auditOk('objections', score('GET', '/admin/audit/objections', adminToken));
 }

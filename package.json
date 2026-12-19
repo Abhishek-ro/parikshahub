@@ -6,6 +6,8 @@
     "infra:up": "docker compose up -d postgres redis s3",
     "stack:up": "docker compose up -d --build --wait",
     "stack:down": "docker compose down",
+    "stack:reset": "docker compose down -v",
+    "scenarios:docker": "docker compose --profile runner run --rm runner",
     "infra:down": "docker compose down",
     "infra:reset": "docker compose down -v",
     "typecheck": "tsc --noEmit",

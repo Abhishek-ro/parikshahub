@@ -181,6 +181,32 @@ services:
       start_period: 10s
     mem_limit: 192m
 
+  runner:
+    image: parikshahub-app
+    profiles: ["runner"]
+    entrypoint: ["node", "dist/scripts/scenarios.js"]
+    command: []
+    environment:
+      REDIS_URL: redis://redis:6379
+      REGISTRATION_URL: http://registration:3001
+      ALLOCATION_URL: http://allocation:3002
+      SCORING_URL: http://scoring:3003
+      RESULTS_URL: http://results:3004
+      GATEWAY_URL: http://sims:4001
+    depends_on:
+      sims:
+        condition: service_healthy
+      registration:
+        condition: service_healthy
+      allocation:
+        condition: service_healthy
+      scoring:
+        condition: service_healthy
+      results:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 256m
+
 volumes:
   pgdata:
   redisdata:
