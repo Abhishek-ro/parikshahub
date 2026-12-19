@@ -5,6 +5,7 @@ import { startRelay } from '../../common/outbox.js';
 import { createRedis } from '../../common/redis.js';
 import { dbUrl, redisUrl, streamName } from '../../common/services.js';
 import { startConsumer } from '../../common/streams.js';
+import { currentVersions } from '../../common/versions.js';
 import { createObjectStore } from '../../common/objectStore.js';
 import { loadScanConfig } from './config.js';
 import { ObjectionService } from './objections.js';
@@ -35,6 +36,7 @@ startConsumer({
   group: 'scoring',
   consumer: `scoring-${process.pid}`,
   logger,
+  versions: currentVersions(['AdmitCardIssued']),
   handler: async (event) => {
     await scan.handleAllocationEvent(event);
   },
@@ -46,6 +48,7 @@ startConsumer({
   group: 'scoring',
   consumer: `scoring-${process.pid}`,
   logger,
+  versions: currentVersions(['ObjectionFeePaid']),
   handler: async (event) => {
     await objections.handleRegistrationEvent(event);
   },

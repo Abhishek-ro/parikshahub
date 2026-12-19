@@ -5,6 +5,7 @@ import { startRelay } from '../../common/outbox.js';
 import { createRedis } from '../../common/redis.js';
 import { dbUrl, redisUrl, streamName } from '../../common/services.js';
 import { startConsumer } from '../../common/streams.js';
+import { currentVersions } from '../../common/versions.js';
 import { sleep } from '../../common/util.js';
 import { loadConfig } from './config.js';
 import { httpGatewayClient } from './gateway.js';
@@ -38,6 +39,7 @@ startConsumer({
   group: 'registration',
   consumer: `registration-${process.pid}`,
   logger,
+  versions: currentVersions(['ObjectionRaised', 'ObjectionUpheld', 'ObjectionRejected']),
   handler: async (event) => {
     await refunds.handleScoringEvent(event);
   },

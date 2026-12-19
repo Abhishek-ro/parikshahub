@@ -5,6 +5,7 @@ import { startRelay } from '../../common/outbox.js';
 import { createRedis } from '../../common/redis.js';
 import { dbUrl, redisUrl, streamName } from '../../common/services.js';
 import { startConsumer } from '../../common/streams.js';
+import { currentVersions } from '../../common/versions.js';
 import { AllocationService } from './service.js';
 
 const logger = createLogger('allocation-worker');
@@ -28,6 +29,7 @@ startConsumer({
   group: 'allocation',
   consumer: `allocation-${process.pid}`,
   logger,
+  versions: currentVersions(['ApplicationCompleted']),
   handler: async (event) => {
     await service.handleRegistrationEvent(event);
   },

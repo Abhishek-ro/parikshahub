@@ -3,6 +3,7 @@ import { authenticate, requireRole } from '../../common/auth.js';
 import { createApp, errorHandler, HttpError } from '../../common/http.js';
 import type { Logger } from '../../common/logger.js';
 import type { ResultsConfig } from './config.js';
+import type { LookupGuard } from './lookupGuard.js';
 import { lookupSchema, ROLL_PATTERN, stageSchema, type ResultsService } from './service.js';
 
 const meritQuery = z.object({
@@ -14,13 +15,26 @@ const meritQuery = z.object({
     .optional(),
 });
 
-export function buildApi(deps: { config: ResultsConfig; logger: Logger }, service: ResultsService) {
+export function buildApi(deps: { config: ResultsConfig; logger: Logger; guard?: LookupGuard }, service: ResultsService) {
   const app = createApp('results');
   const auth = authenticate(deps.config.jwtSecret);
 
   app.get('/results/lookup', async (req, res) => {
     const input = lookupSchema.parse({ rollNo: req.query.rollNo, dob: req.query.dob });
-    const found = await service.lookup(input.rollNo, input.dob);
+    const wait = (await deps.guard?.blockedFor(input.rollNo)) ?? 0;
+    if (wait > 0) {
+      res.set('retry-after', String(wait));
+      throw new HttpError(429, 'too many wrong tries for this roll number, try again later', 'too_many_tries');
+    }
+    let found;
+    try {
+      found = await service.lookup(input.rollNo, input.dob);
+    } catch (err) {
+      if (err instanceof HttpError && err.code === 'not_found') {
+        await deps.guard?.recordMiss(input.rollNo);
+      }
+      throw err;
+    }
     res.set('cache-control', 'no-store');
     res.json(found);
   });
@@ -46,6 +60,11 @@ export function buildApi(deps: { config: ResultsConfig; logger: Logger }, servic
 
   app.get('/admin/results/revisions', auth, requireRole('admin', 'ops', 'department'), async (_req, res) => {
     res.json(await service.listRevisions());
+  });
+
+  app.get('/admin/results/revisions/:revision/rebuild', auth, requireRole('admin', 'ops'), async (req, res) => {
+    const revision = z.coerce.number().int().min(1).parse(req.params.revision);
+    res.json(await service.rebuildCheck(revision));
   });
 
   app.get('/admin/results/candidates/:rollNo', auth, requireRole('admin'), async (req, res) => {

@@ -1,7 +1,9 @@
 import type { Redis } from 'ioredis';
 import { envelopeSchema, type EventEnvelope } from './events.js';
 import type { Logger } from './logger.js';
+import { parkedName } from './parked.js';
 import { runWithTrace } from './trace.js';
+import { applyVersionPolicy, type VersionPolicies } from './versions.js';
 
 export interface ConsumerOptions {
   redis: Redis;
@@ -9,6 +11,7 @@ export interface ConsumerOptions {
   group: string;
   consumer: string;
   handler: (event: EventEnvelope) => Promise<void>;
+  versions?: VersionPolicies;
   logger: Logger;
   blockMs?: number;
   claimIdleMs?: number;
@@ -48,6 +51,35 @@ export function startConsumer(opts: ConsumerOptions): { stop: () => Promise<void
     opts.logger.error({ id, reason, stream: opts.stream }, 'message moved to dead-letter stream');
   }
 
+  async function park(id: string, raw: string, envelope: EventEnvelope, knownVersion: number): Promise<void> {
+    await control
+      .multi()
+      .xadd(
+        parkedName(opts.group),
+        '*',
+        'data',
+        raw,
+        'type',
+        envelope.type,
+        'version',
+        String(envelope.version),
+        'knownVersion',
+        String(knownVersion),
+        'sourceStream',
+        opts.stream,
+        'sourceId',
+        id,
+        'parkedAt',
+        String(Date.now()),
+      )
+      .xack(opts.stream, opts.group, id)
+      .exec();
+    opts.logger.warn(
+      { eventId: envelope.eventId, type: envelope.type, version: envelope.version, knownVersion },
+      'event is newer than this consumer understands, parked until it is upgraded',
+    );
+  }
+
   async function handleMessage(id: string, fields: string[]): Promise<void> {
     const raw = fieldValue(fields, 'data');
     let envelope: EventEnvelope;
@@ -57,6 +89,16 @@ export function startConsumer(opts: ConsumerOptions): { stop: () => Promise<void
       await moveToDlq(id, raw, 'invalid envelope');
       return;
     }
+    const decision = applyVersionPolicy(envelope, opts.versions);
+    if (decision.kind === 'park') {
+      await park(id, raw, envelope, decision.knownVersion);
+      return;
+    }
+    if (decision.kind === 'broken') {
+      await moveToDlq(id, raw, decision.reason);
+      return;
+    }
+    envelope = decision.envelope;
     try {
       await runWithTrace(envelope.traceId, () => opts.handler(envelope));
       await control.xack(opts.stream, opts.group, id);

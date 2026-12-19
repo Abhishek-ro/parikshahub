@@ -5,7 +5,8 @@ import type { Clock } from '../../src/common/clock.js';
 import { createPool, type Pool } from '../../src/common/db.js';
 import { buildEnvelope } from '../../src/common/events.js';
 import { createLogger } from '../../src/common/logger.js';
-import { loadConfig } from '../../src/services/results/config.js';
+import type { Redis } from 'ioredis';
+import { loadConfig, type ResultsConfig } from '../../src/services/results/config.js';
 import { createResults } from '../../src/services/results/index.js';
 import type { ResultsService } from '../../src/services/results/service.js';
 import { resultsTestDbUrl } from '../setup/env.js';
@@ -13,6 +14,7 @@ import { resultsTestDbUrl } from '../setup/env.js';
 export interface ApiResult {
   status: number;
   json: any;
+  retryAfter: string | null;
 }
 
 export class TestClock implements Clock {
@@ -70,12 +72,12 @@ export function rollOf(n: number): string {
   return `PH26${String(n).padStart(7, '0')}`;
 }
 
-export async function startResultsHarness(): Promise<ResultsHarness> {
-  const config = loadConfig();
+export async function startResultsHarness(opts: { redis?: Redis; config?: Partial<ResultsConfig> } = {}): Promise<ResultsHarness> {
+  const config = { ...loadConfig(), ...(opts.config ?? {}) };
   const pool = createPool(resultsTestDbUrl(), 20);
   const clock = new TestClock();
   const logger = createLogger('test');
-  const { app, service } = createResults({ pool, clock, logger, config });
+  const { app, service } = createResults({ pool, clock, logger, config, redis: opts.redis });
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -109,7 +111,7 @@ export async function startResultsHarness(): Promise<ResultsHarness> {
     } catch {
       json = text;
     }
-    return { status: res.status, json };
+    return { status: res.status, json, retryAfter: res.headers.get('retry-after') };
   }
 
   const scoring = (type: string, aggregateId: string, payload: Record<string, unknown>) =>

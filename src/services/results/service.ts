@@ -58,6 +58,7 @@ export const stageSchema = z.object({
   publishAt: z.iso.datetime({ offset: true }),
   reason: z.string().min(3).max(500),
   normalisationVersion: z.number().int().min(1).optional(),
+  rebuildOf: z.number().int().min(1).optional(),
 });
 
 export type StageInput = z.infer<typeof stageSchema>;
@@ -247,6 +248,23 @@ export class ResultsService {
       if (input.normalisationVersion !== undefined && input.normalisationVersion !== latest.version) {
         throw new HttpError(409, `only the latest normalisation (${latest.version}) can be staged`, 'stale_normalisation');
       }
+      if (input.rebuildOf !== undefined) {
+        const base = await client.query<{ norm_version: number }>(
+          `SELECT norm_version FROM result_revisions WHERE revision = $1`,
+          [input.rebuildOf],
+        );
+        const baseRow = base.rows[0];
+        if (!baseRow) {
+          throw new HttpError(404, `revision ${input.rebuildOf} does not exist`, 'no_such_revision');
+        }
+        if (baseRow.norm_version !== latest.version) {
+          throw new HttpError(
+            409,
+            `revision ${input.rebuildOf} used normalisation ${baseRow.norm_version} but the latest is ${latest.version}, stage the latest one normally`,
+            'rebuild_stale',
+          );
+        }
+      }
       const open = await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM revision_runs WHERE applied_at IS NULL`);
       if ((open.rows[0]?.n ?? 0) > 0) {
         throw new HttpError(409, `${open.rows[0]?.n} key revisions are not finished, so some sheets may not be scored against the final key`, 'key_revision_open');
@@ -268,7 +286,7 @@ export class ResultsService {
         `SELECT revision, norm_version, publish_at FROM result_revisions ORDER BY revision DESC LIMIT 1`,
       );
       const last = prev.rows[0];
-      if (last && last.norm_version === latest.version) {
+      if (last && last.norm_version === latest.version && input.rebuildOf === undefined) {
         throw new HttpError(409, 'this normalisation is already staged as a revision', 'nothing_new');
       }
       if (last && publishAt.getTime() <= last.publish_at.getTime()) {
@@ -297,12 +315,70 @@ export class ResultsService {
         {
           type: 'ResultsStaged',
           aggregateId: String(revision),
-          payload: { revision, normalisationVersion: latest.version, candidates: latest.candidates, publishAt: publishAt.toISOString(), reason: input.reason },
+          payload: {
+            revision,
+            normalisationVersion: latest.version,
+            candidates: latest.candidates,
+            publishAt: publishAt.toISOString(),
+            reason: input.reason,
+            ...(input.rebuildOf === undefined ? {} : { rebuildOf: input.rebuildOf }),
+          },
         },
         now,
       );
       return { revision, candidates: latest.candidates, publishAt: publishAt.toISOString() };
     });
+  }
+
+  async rebuildCheck(revision: number) {
+    const { pool } = this.deps;
+    const rev = await pool.query<{ norm_version: number }>(`SELECT norm_version FROM result_revisions WHERE revision = $1`, [revision]);
+    const base = rev.rows[0];
+    if (!base) {
+      throw new HttpError(404, `revision ${revision} does not exist`, 'no_such_revision');
+    }
+    const started = Date.now();
+    const params = [revision, base.norm_version];
+    const compare = `
+      FROM (
+        SELECT s.roll_no, s.shift, s.raw_quarters, s.wrong, s.normalised,
+               rank() OVER (ORDER BY s.normalised DESC, s.wrong ASC, a.date_of_birth ASC)::int AS merit_rank
+        FROM staged_scores s JOIN applicants a ON a.applicant_id = s.applicant_id
+        WHERE s.norm_version = $2
+      ) r
+      FULL JOIN (
+        SELECT roll_no, shift, raw_quarters, wrong, normalised, merit_rank FROM results WHERE revision = $1
+      ) x ON x.roll_no = r.roll_no
+      WHERE r.roll_no IS NULL OR x.roll_no IS NULL
+         OR r.merit_rank <> x.merit_rank OR r.normalised <> x.normalised OR r.wrong <> x.wrong
+         OR r.raw_quarters <> x.raw_quarters OR r.shift <> x.shift`;
+    const count = await pool.query<{ n: number }>(`SELECT count(*)::int AS n ${compare}`, params);
+    const differences = await pool.query(
+      `SELECT coalesce(x.roll_no, r.roll_no) AS "rollNo",
+              x.merit_rank AS "storedRank", r.merit_rank AS "rebuiltRank",
+              x.normalised::text AS "storedNormalised", r.normalised::text AS "rebuiltNormalised",
+              x.wrong AS "storedWrong", r.wrong AS "rebuiltWrong"
+       ${compare}
+       ORDER BY coalesce(x.roll_no, r.roll_no) LIMIT 20`,
+      params,
+    );
+    const totals = await pool.query<{ stored: number; rebuilt: number }>(
+      `SELECT (SELECT count(*)::int FROM results WHERE revision = $1) AS stored,
+              (SELECT count(*)::int FROM staged_scores s JOIN applicants a ON a.applicant_id = s.applicant_id
+               WHERE s.norm_version = $2) AS rebuilt`,
+      params,
+    );
+    const differenceCount = count.rows[0]?.n ?? 0;
+    return {
+      revision,
+      normalisationVersion: base.norm_version,
+      storedCandidates: totals.rows[0]?.stored ?? 0,
+      rebuiltCandidates: totals.rows[0]?.rebuilt ?? 0,
+      identical: differenceCount === 0,
+      differenceCount,
+      differences: differences.rows,
+      tookMs: Date.now() - started,
+    };
   }
 
   async currentRevision(client: Pool | Client = this.deps.pool, at?: Date) {

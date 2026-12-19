@@ -5,6 +5,7 @@ import { startRelay } from '../../common/outbox.js';
 import { createRedis } from '../../common/redis.js';
 import { dbUrl, redisUrl, streamName } from '../../common/services.js';
 import { startConsumer } from '../../common/streams.js';
+import { currentVersions } from '../../common/versions.js';
 import { loadConfig } from './config.js';
 import { ResultsService } from './service.js';
 
@@ -24,6 +25,13 @@ startConsumer({
   group: 'results',
   consumer: `results-${process.pid}`,
   logger,
+  versions: currentVersions([
+    'CandidateScored',
+    'NormalisationCompleted',
+    'KeyVersionPublished',
+    'KeyRevisionApplied',
+    'RevisionRunFailed',
+  ]),
   handler: async (event) => {
     await service.handleScoringEvent(event);
   },
@@ -35,6 +43,7 @@ startConsumer({
   group: 'results',
   consumer: `results-${process.pid}`,
   logger,
+  versions: currentVersions(['ApplicationCompleted']),
   handler: async (event) => {
     await service.handleRegistrationEvent(event);
   },

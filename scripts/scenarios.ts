@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Decimal } from 'decimal.js';
 import { signToken } from '../src/common/auth.js';
 import { setClockOffset, setClockTo } from '../src/common/clock.js';
@@ -808,6 +809,59 @@ async function objectionsAndRefunds(): Promise<void> {
   await auditOk('objections', score('GET', '/admin/audit/objections', adminToken));
 }
 
+async function laterChecks(): Promise<void> {
+  phase('Scenarios 17 and 18 and the lookup lock: a newer event version, a rebuilt merit list, wrong guesses');
+  const parkedLen = async (group: string): Promise<number> => redis.xlen(`parked.${group}`).catch(() => 0);
+  const before = { allocation: await parkedLen('allocation'), results: await parkedLen('results') };
+  const eventId = randomUUID();
+  const envelope = {
+    eventId,
+    type: 'ApplicationCompleted',
+    version: 2,
+    occurredAt: new Date().toISOString(),
+    traceId: randomUUID(),
+    producer: 'registration',
+    aggregateId: eventId,
+    payload: { applicantId: eventId, shapeFromTheFuture: true },
+  };
+  await redis.xadd('ev.registration', '*', 'data', JSON.stringify(envelope));
+  await waitFor('a version 2 event is parked by allocation and by results', async () => (await parkedLen('allocation')) === before.allocation + 1 && (await parkedLen('results')) === before.results + 1, 30000, 500);
+  const stuck = await redis.xpending('ev.registration', 'allocation').catch(() => null);
+  check('the parked event is not left pending in the source stream', !stuck || Number((stuck as unknown[])[0]) === 0);
+  for (const group of ['allocation', 'results']) {
+    const entries = (await redis.xrange(`parked.${group}`, '-', '+')) as [string, string[]][];
+    for (const [id, fields] of entries) {
+      if (fields.includes(eventId) || fields.some((f) => f.includes(eventId))) {
+        await redis.xdel(`parked.${group}`, id);
+      }
+    }
+  }
+  check('the parked test event was cleared again', (await parkedLen('allocation')) === before.allocation && (await parkedLen('results')) === before.results);
+  const health = await Promise.all([
+    call(URLS.reg, 'GET', '/health'),
+    call(URLS.alloc, 'GET', '/health'),
+    call(URLS.score, 'GET', '/health'),
+    call(URLS.res, 'GET', '/health'),
+  ]);
+  check('all four services still answer after the parked event', health.every((h) => h.status === 200));
+
+  const rebuilt = await results('GET', '/admin/results/revisions/1/rebuild', adminToken);
+  check('the published merit list equals a rebuild from the staged scores', rebuilt.status === 200 && rebuilt.json?.identical === true && rebuilt.json?.storedCandidates === published.length, rebuilt.status === 200 ? `${rebuilt.json?.storedCandidates} ranked, ${rebuilt.json?.differenceCount} differences, ${rebuilt.json?.tookMs} ms` : `status ${rebuilt.status}`);
+
+  const lockRoll = `PH269${String(Date.now() % 1000000).padStart(6, '0')}`;
+  const guesses: number[] = [];
+  for (let i = 0; i < 12; i += 1) {
+    const day = String(1 + i).padStart(2, '0');
+    guesses.push((await results('GET', `/results/lookup?rollNo=${lockRoll}&dob=1990-02-${day}`)).status);
+  }
+  check('after ten wrong tries one roll number is locked for a while', guesses.slice(0, 10).every((s) => s === 404) && guesses.slice(10).every((s) => s === 429), guesses.join(','));
+  const sample = published[0];
+  if (sample) {
+    const fine = await results('GET', `/results/lookup?rollNo=${sample.a.roll}&dob=${sample.a.dob}`);
+    check('other roll numbers are not affected by the lock', fine.status === 200);
+  }
+}
+
 async function main(): Promise<void> {
   const started = Date.now();
   console.log('ParikshaHub scenario runner');
@@ -819,6 +873,7 @@ async function main(): Promise<void> {
   await marking();
   await publish();
   await objectionsAndRefunds();
+  await laterChecks();
   phase('Final audits');
   await auditOk('fees', reg('GET', '/admin/audit/fees', adminToken));
   await auditOk('allocation', alloc('GET', '/admin/audit/allocation', adminToken));

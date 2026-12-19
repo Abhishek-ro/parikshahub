@@ -15,6 +15,7 @@
     "scenarios": "tsx scripts/scenarios.ts",
     "token": "tsx scripts/token.ts",
     "web": "node web/server.mjs",
+    "parked": "tsx scripts/parked.ts",
     "test": "vitest run",
     "migrate": "tsx scripts/migrate.ts",
     "generate:registration": "drizzle-kit generate --config drizzle.registration.config.ts",

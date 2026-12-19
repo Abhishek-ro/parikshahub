@@ -13,7 +13,7 @@ const redis = createRedis(redisUrl());
 const clock = new OffsetClock(redis);
 await clock.start();
 
-const { app } = createResults({ pool, clock, logger, config });
+const { app } = createResults({ pool, clock, logger, config, redis });
 app.listen(config.port, () => {
   logger.info({ port: config.port }, 'results api listening');
 });
