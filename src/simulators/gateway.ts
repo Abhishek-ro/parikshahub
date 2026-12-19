@@ -74,6 +74,9 @@ export function createGatewaySim(secret: string) {
 
   const app = express();
   app.use(express.json());
+  app.get('/health', (_req, res) => {
+    res.json({ service: 'gateway-simulator', status: 'ok' });
+  });
 
   app.post('/payments', async (req, res) => {
     const { idempotencyKey, reference, customerRef, amountPaise, callbackUrl } = req.body as {

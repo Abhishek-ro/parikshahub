@@ -1,5 +1,25 @@
 name: parikshahub
 
+x-env: &env
+  REDIS_URL: redis://redis:6379
+  REGISTRATION_DB_URL: postgres://registration:registration@postgres:5432/registration
+  ALLOCATION_DB_URL: postgres://allocation:allocation@postgres:5432/allocation
+  SCORING_DB_URL: postgres://scoring:scoring@postgres:5432/scoring
+  RESULTS_DB_URL: postgres://results:results@postgres:5432/results
+  S3_ENDPOINT: http://s3:8333
+  GATEWAY_URL: http://sims:4001
+  REGISTRATION_PUBLIC_URL: http://registration:3001
+  ALLOCATION_PUBLIC_URL: http://localhost:3002
+  LOG_LEVEL: info
+
+x-app: &app
+  image: parikshahub-app
+  build: .
+  restart: unless-stopped
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -21,7 +41,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "384mb", "--maxmemory-policy", "noeviction"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "192mb", "--maxmemory-policy", "noeviction"]
     ports:
       - "6379:6379"
     volumes:
@@ -31,7 +51,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
-    mem_limit: 512m
+    mem_limit: 256m
 
   s3:
     image: chrislusf/seaweedfs:latest
@@ -41,7 +61,125 @@ services:
     volumes:
       - s3data:/data
       - ./infra/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
-    mem_limit: 512m
+    mem_limit: 384m
+
+  migrate:
+    image: parikshahub-app
+    build: .
+    command: ["node", "dist/scripts/migrate.js"]
+    environment:
+      <<: *env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 192m
+
+  sims:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "simulators/main"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=80
+    ports:
+      - "4001:4001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4001/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    mem_limit: 128m
+
+  registration:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/registration/server", "services/registration/worker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
+    ports:
+      - "3001:3001"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      sims:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    mem_limit: 192m
+
+  allocation:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/allocation/server", "services/allocation/worker", "services/allocation/cardWorker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=192
+    ports:
+      - "3002:3002"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3002/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    mem_limit: 320m
+
+  scoring:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/scoring/server", "services/scoring/worker", "services/scoring/scanWorker", "services/scoring/scoreWorker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=192
+    ports:
+      - "3003:3003"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3003/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    mem_limit: 320m
+
+  results:
+    <<: *app
+    command: ["node", "dist/src/launch.js", "services/results/server", "services/results/worker"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: --max-old-space-size=128
+    ports:
+      - "3004:3004"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3004/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    mem_limit: 192m
 
 volumes:
   pgdata:

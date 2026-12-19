@@ -1,0 +1,785 @@
+import { Decimal } from 'decimal.js';
+import { signToken } from '../src/common/auth.js';
+import { setClockOffset, setClockTo } from '../src/common/clock.js';
+import { createRedis } from '../src/common/redis.js';
+import { redisUrl } from '../src/common/services.js';
+import { sleep } from '../src/common/util.js';
+import { encodeSheet, type Mark } from '../src/services/scoring/sheetFormat.js';
+import { HubClient } from '../src/simulators/hub.js';
+
+type J = any;
+
+const args = new Map<string, string>();
+for (let i = 2; i < process.argv.length; i += 1) {
+  const arg = process.argv[i] as string;
+  if (arg.startsWith('--')) {
+    const next = process.argv[i + 1];
+    if (next !== undefined && !next.startsWith('--')) {
+      args.set(arg.slice(2), next);
+      i += 1;
+    } else {
+      args.set(arg.slice(2), 'true');
+    }
+  }
+}
+
+const SEED = Number(args.get('seed') ?? 1);
+const COUNT = Number(args.get('applicants') ?? 240);
+const QUESTIONS = Number(args.get('questions') ?? 20);
+const ALLOW_DIRTY = args.has('allow-dirty');
+const SECRET = process.env.JWT_SECRET ?? 'dev-only-not-a-real-secret';
+const URLS = {
+  reg: process.env.REGISTRATION_URL ?? 'http://localhost:3001',
+  alloc: process.env.ALLOCATION_URL ?? 'http://localhost:3002',
+  score: process.env.SCORING_URL ?? 'http://localhost:3003',
+  res: process.env.RESULTS_URL ?? 'http://localhost:3004',
+  gw: process.env.GATEWAY_URL ?? 'http://localhost:4001',
+};
+
+if (!Number.isInteger(COUNT) || COUNT < 30 || COUNT > 5000) {
+  throw new Error('--applicants must be a whole number between 30 and 5000');
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const rng = mulberry32(SEED);
+const chance = (p: number): boolean => rng() < p;
+const int = (n: number): number => Math.floor(rng() * n);
+function pick<T>(items: readonly T[]): T {
+  return items[int(items.length)] as T;
+}
+function shuffle<T>(items: T[]): T[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i -= 1) {
+    const j = int(i + 1);
+    [out[i], out[j]] = [out[j] as T, out[i] as T];
+  }
+  return out;
+}
+
+const D = Decimal.clone({ precision: 50, rounding: Decimal.ROUND_HALF_UP });
+const OPTIONS = ['A', 'B', 'C', 'D'] as const;
+
+interface Call {
+  status: number;
+  json: J;
+}
+
+async function call(base: string, method: string, path: string, token?: string, body?: unknown): Promise<Call> {
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers: {
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json: J = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = text;
+  }
+  return { status: res.status, json };
+}
+
+const reg = (m: string, p: string, t?: string, b?: unknown) => call(URLS.reg, m, p, t, b);
+const alloc = (m: string, p: string, t?: string, b?: unknown) => call(URLS.alloc, m, p, t, b);
+const score = (m: string, p: string, t?: string, b?: unknown) => call(URLS.score, m, p, t, b);
+const results = (m: string, p: string, t?: string, b?: unknown) => call(URLS.res, m, p, t, b);
+const gw = (m: string, p: string, b?: unknown) => call(URLS.gw, m, p, undefined, b);
+
+const adminToken = signToken({ sub: 'runner-admin', role: 'admin' }, SECRET);
+const reviewerToken = signToken({ sub: 'runner-reviewer', role: 'reviewer' }, SECRET);
+
+const redis = createRedis(redisUrl());
+
+const checks: { name: string; ok: boolean; detail: string }[] = [];
+let phaseNo = 0;
+
+function phase(title: string): void {
+  phaseNo += 1;
+  console.log(`\n== ${phaseNo}. ${title}`);
+}
+
+function say(text: string): void {
+  console.log(`   ${text}`);
+}
+
+function check(name: string, ok: boolean, detail = ''): boolean {
+  checks.push({ name, ok, detail });
+  console.log(`   ${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`);
+  return ok;
+}
+
+async function pmap<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const i = next;
+      next += 1;
+      if (i >= items.length) {
+        return;
+      }
+      out[i] = await fn(items[i] as T, i);
+    }
+  });
+  await Promise.all(lanes);
+  return out;
+}
+
+async function waitFor(label: string, fn: () => Promise<boolean>, timeoutMs = 120000, everyMs = 600): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await fn()) {
+      return true;
+    }
+    await sleep(everyMs);
+  }
+  check(label, false, `gave up after ${Math.round(timeoutMs / 1000)} s`);
+  return false;
+}
+
+interface Applicant {
+  index: number;
+  id: string;
+  token: string;
+  dob: string;
+  waiver: boolean;
+  needsGroundFloor: boolean;
+  needsScribe: boolean;
+  prefs: [string, string, string];
+  paymentId?: string;
+  seat?: J;
+  roll?: string;
+  shift?: number;
+  centreId?: string;
+  kind?: 'ok' | 'roll' | 'smudge' | 'corrupt';
+  answers?: (string | null)[];
+}
+
+const DEFAULT_FAULTS = {
+  holdCreateMs: 0,
+  callbackCopies: 1,
+  lateCallbackCopies: 0,
+  dropCallbacks: false,
+  queryMode: 'truth',
+  holdRefundMs: 0,
+  refundMode: 'instant',
+};
+
+async function setFaults(faults: Record<string, unknown>): Promise<void> {
+  await gw('POST', '/control/faults', { ...DEFAULT_FAULTS, ...faults });
+}
+
+async function payAtGateway(paymentId: string, outcome: 'SUCCEEDED' | 'FAILED'): Promise<boolean> {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const res = await gw('POST', `/control/pay/${paymentId}`, { outcome });
+    if (res.status === 200) {
+      return true;
+    }
+    await sleep(500);
+  }
+  return false;
+}
+
+async function auditOk(label: string, call_: Promise<Call>): Promise<void> {
+  const res = await call_;
+  check(`${label} audit reports no violations`, res.status === 200 && res.json?.ok === true, res.status === 200 ? '' : `status ${res.status}`);
+}
+
+async function preflight(): Promise<void> {
+  phase('Preflight');
+  for (const [name, url] of Object.entries(URLS)) {
+    let up = false;
+    try {
+      const res = await fetch(`${url}/health`);
+      up = res.status === 200;
+    } catch {
+      up = false;
+    }
+    if (!check(`${name} answers at ${url}`, up)) {
+      console.log('\nStart the system first with: docker compose up -d --build --wait');
+      process.exit(2);
+    }
+  }
+  const runs = await alloc('GET', '/admin/allocation/runs', adminToken);
+  const keys = await score('GET', '/admin/keys', adminToken);
+  const dirty = (Array.isArray(runs.json) && runs.json.length > 0) || (Array.isArray(keys.json) && keys.json.length > 0);
+  if (dirty && !ALLOW_DIRTY) {
+    console.log('\nThis system already holds an exam run. Start clean with: docker compose down -v && docker compose up -d --build --wait');
+    console.log('(or pass --allow-dirty to run on top of existing data, which weakens some checks)');
+    process.exit(2);
+  }
+  await gw('POST', '/control/reset');
+  await setClockOffset(redis, 0);
+  say(`seed ${SEED}, ${COUNT} applicants, ${QUESTIONS} questions`);
+}
+
+const applicants: Applicant[] = [];
+
+async function registerAndPay(): Promise<void> {
+  phase('Scenario 1: registration and fee payment with timeouts, duplicate, late and lost callbacks');
+  const dobs = Array.from({ length: 24 }, (_, i) => `${1997 + (i % 7)}-${String(1 + (i % 12)).padStart(2, '0')}-${String(1 + ((i * 5) % 27)).padStart(2, '0')}`);
+  const districts = ['D1', 'D2', 'D3', 'D4', 'D5', 'D6'];
+  const draft = Array.from({ length: COUNT }, (_, index) => ({
+    index,
+    dob: pick(dobs),
+    waiver: chance(0.25),
+    needsGroundFloor: chance(0.06),
+    needsScribe: chance(0.04),
+    prefs: shuffle(districts).slice(0, 3) as [string, string, string],
+  }));
+  const created = await pmap(draft, 10, async (d) => {
+    const res = await reg('POST', '/applicants', undefined, {
+      fullName: `Candidate ${d.index + 1}`,
+      dateOfBirth: d.dob,
+      districtPreferences: d.prefs,
+      needsGroundFloor: d.needsGroundFloor,
+      needsScribe: d.needsScribe,
+      waiverEligible: d.waiver,
+    });
+    return { d, res };
+  });
+  for (const { d, res } of created) {
+    if (res.status !== 201) {
+      throw new Error(`registration failed: ${res.status} ${JSON.stringify(res.json)}`);
+    }
+    applicants.push({ ...d, id: res.json.applicantId, token: res.json.token });
+  }
+  const payers = shuffle(applicants.filter((a) => !a.waiver));
+  say(`${applicants.length} registered, ${applicants.length - payers.length} fee waivers, ${payers.length} must pay`);
+
+  const share = (from: number, to: number) => payers.slice(Math.floor(payers.length * from), Math.floor(payers.length * to));
+  const batches: { name: string; faults: Record<string, unknown>; members: Applicant[]; presses: number; failFirst?: boolean }[] = [
+    { name: 'plain payments', faults: {}, members: share(0, 0.3), presses: 1 },
+    { name: 'every callback sent three times, two more arrive late', faults: { callbackCopies: 3, lateCallbackCopies: 2 }, members: share(0.3, 0.5), presses: 1 },
+    { name: 'callbacks lost, the sweeper must ask the gateway', faults: { dropCallbacks: true }, members: share(0.5, 0.7), presses: 1 },
+    { name: 'gateway slower than our timeout, candidate presses pay three times', faults: { holdCreateMs: 4500 }, members: share(0.7, 0.85), presses: 3 },
+    { name: 'first attempt fails at the bank, candidate tries again', faults: {}, members: share(0.85, 1), presses: 1, failFirst: true },
+  ];
+
+  for (const batch of batches) {
+    if (batch.members.length === 0) {
+      continue;
+    }
+    await setFaults(batch.faults);
+    await pmap(batch.members, 8, async (a) => {
+      for (let press = 0; press < batch.presses; press += 1) {
+        const res = await reg('POST', `/applicants/${a.id}/fee-payment`, a.token);
+        if (res.json?.paymentId) {
+          a.paymentId = res.json.paymentId;
+        }
+      }
+    });
+    await pmap(batch.members, 8, async (a) => {
+      let paymentId = a.paymentId;
+      if (!paymentId) {
+        return;
+      }
+      if (batch.failFirst) {
+        await payAtGateway(paymentId, 'FAILED');
+        await waitFor(`first payment of ${a.id} shows as failed`, async () => (await reg('GET', `/applicants/${a.id}/fee-payment`, a.token)).json?.status === 'FAILED', 30000, 300);
+        const again = await reg('POST', `/applicants/${a.id}/fee-payment`, a.token);
+        paymentId = again.json?.paymentId ?? paymentId;
+        a.paymentId = paymentId;
+      }
+      await payAtGateway(paymentId as string, 'SUCCEEDED');
+    });
+    await setFaults({});
+    say(`${batch.members.length} candidates: ${batch.name}`);
+  }
+  await gw('POST', '/control/flush-late');
+
+  const settled = await waitFor('every paying applicant becomes COMPLETE', async () => {
+    const states = await pmap(payers, 20, async (a) => (await reg('GET', `/applicants/${a.id}`, a.token)).json?.status);
+    return states.every((s) => s === 'COMPLETE');
+  }, 150000, 1500);
+  const statuses = await pmap(payers, 20, async (a) => (await reg('GET', `/applicants/${a.id}/fee-payment`, a.token)).json?.status);
+  check('every applicant who paid is COMPLETE', settled);
+  check('no payment is left PENDING or DISPUTED', statuses.every((s) => s === 'SUCCEEDED'), `${statuses.filter((s) => s !== 'SUCCEEDED').length} not settled`);
+
+  await gw('POST', '/control/flush-late');
+  await sleep(1500);
+  const ledger = (await gw('GET', '/control/ledger')).json;
+  const charged = Object.entries(ledger.charges as Record<string, number>);
+  check('no applicant was charged more than once', charged.every(([, n]) => n <= 1), `${charged.length} charged, ${ledger.total} payments created at the gateway`);
+  check('exactly the applicants who owe the fee were charged', charged.length === payers.length && payers.every((a) => ledger.charges[a.id] === 1));
+  check('nobody on a fee waiver was charged', applicants.filter((a) => a.waiver).every((a) => ledger.charges[a.id] === undefined));
+  await auditOk('fees', reg('GET', '/admin/audit/fees', adminToken));
+}
+
+const SHIFTS = [1, 2, 3];
+const centres: { id: string; district: string; seats: number; groundFloorSeats: number; scribeSeats: number }[] = [];
+
+async function allocate(): Promise<void> {
+  phase('Scenario 2: seat allocation within every limit, and scenario 3: a centre is cancelled');
+  const districts = ['D1', 'D2', 'D3', 'D4', 'D5', 'D6'];
+  const base = Math.ceil((COUNT * 1.08) / 34.8);
+  for (const district of districts) {
+    for (const suffix of ['A', 'B']) {
+      const tight = district === 'D5' || district === 'D6';
+      const seats = tight ? Math.max(1, Math.floor(base * 0.5)) : Math.ceil(base * 1.2);
+      const groundFloorSeats = Math.min(seats, Math.ceil(seats * 0.2));
+      const scribeSeats = Math.min(seats, Math.ceil(seats * 0.15));
+      centres.push({ id: `${district}-${suffix}`, district, seats, groundFloorSeats, scribeSeats });
+    }
+  }
+  for (const c of centres) {
+    const res = await alloc('PUT', `/admin/centres/${c.id}`, adminToken, {
+      name: `Centre ${c.id}`,
+      district: c.district,
+      slots: SHIFTS.map((shift) => ({ shift, seats: c.seats, groundFloorSeats: c.groundFloorSeats, scribeSeats: c.scribeSeats })),
+    });
+    if (res.status !== 200) {
+      throw new Error(`could not create centre ${c.id}: ${res.status} ${JSON.stringify(res.json)}`);
+    }
+  }
+  const totalSeats = centres.reduce((n, c) => n + c.seats * SHIFTS.length, 0);
+  say(`${centres.length} centres, ${totalSeats} seats for ${applicants.length} applicants`);
+
+  let unknown = [...applicants];
+  await waitFor('allocation hears about every completed application', async () => {
+    const answers = await pmap(unknown, 20, async (a) => ({ a, status: (await alloc('GET', `/applicants/${a.id}/seat`, adminToken)).status }));
+    unknown = answers.filter((x) => x.status === 404).map((x) => x.a);
+    return unknown.length === 0;
+  }, 120000, 800);
+
+  const runs = await Promise.all([1, 2, 3].map(() => alloc('POST', '/admin/allocation/runs', adminToken)));
+  check('three allocation runs started at the same moment all succeed', runs.every((r) => r.status === 201), runs.map((r) => r.status).join(','));
+  await pmap(applicants, 20, async (a) => {
+    a.seat = (await alloc('GET', `/applicants/${a.id}/seat`, adminToken)).json;
+  });
+  const allocated = applicants.filter((a) => a.seat?.status === 'ALLOCATED');
+  const unallocated = applicants.filter((a) => a.seat?.status === 'UNALLOCATED');
+  check('every applicant has a seat or an explicit unallocated flag', allocated.length + unallocated.length === applicants.length, `${allocated.length} seated, ${unallocated.length} unallocated`);
+  const perSlot = new Map<string, number>();
+  for (const a of allocated) {
+    const key = `${a.seat.centreId}/${a.seat.shift}`;
+    perSlot.set(key, (perSlot.get(key) ?? 0) + 1);
+  }
+  const limits = new Map(centres.map((c) => [c.id, c.seats]));
+  check('no centre shift is over its seat limit', [...perSlot].every(([key, n]) => n <= (limits.get(key.split('/')[0] as string) as number)));
+  say(`${allocated.filter((a) => a.seat.outsidePreference).length} seated outside their three districts, ${allocated.filter((a) => a.seat.prefRank === 1).length} got their first choice`);
+  await auditOk('allocation', alloc('GET', '/admin/audit/allocation', adminToken));
+
+  const target = [...perSlot.keys()].map((k) => k.split('/')[0] as string).filter((v, i, all) => all.indexOf(v) === i)[0] as string;
+  const inTarget = allocated.filter((a) => a.seat.centreId === target);
+  const before = new Map(allocated.map((a) => [a.id, JSON.stringify(a.seat)]));
+  const cancelled = await alloc('POST', `/admin/centres/${target}/cancel`, adminToken);
+  check(`centre ${target} cancelled`, cancelled.status === 200, `${inTarget.length} candidates were seated there`);
+  await pmap(applicants, 20, async (a) => {
+    a.seat = (await alloc('GET', `/applicants/${a.id}/seat`, adminToken)).json;
+  });
+  check('nobody is left at the cancelled centre', applicants.every((a) => a.seat?.centreId !== target));
+  check('every other candidate keeps exactly the seat they had', allocated.filter((a) => !inTarget.includes(a)).every((a) => JSON.stringify(a.seat) === before.get(a.id)));
+  await auditOk('allocation after the cancellation', alloc('GET', '/admin/audit/allocation', adminToken));
+}
+
+async function admitCards(): Promise<void> {
+  phase('Scenarios 4, 5 and 6: bulk admit cards, an urgent reissue, and downloads while generating');
+  const seated = applicants.filter((a) => a.seat?.status === 'ALLOCATED');
+  const gen = await alloc('POST', '/admin/admit-cards/generate', adminToken);
+  check('bulk generation accepted', gen.status === 202, `${gen.json?.created} cards in ${gen.json?.chunks} chunks`);
+  const batchId = gen.json?.batchId as string;
+
+  const sample = shuffle(seated).slice(0, Math.min(30, seated.length));
+  const downloads = await pmap(sample, 10, async (a) => (await alloc('GET', `/applicants/${a.id}/admit-card/download`, a.token)).status);
+  check('downloads while cards are being made answer 200 or "still generating", never an error', downloads.every((s) => s === 200 || s === 202), downloads.filter((s) => s === 200).length + ' ready, ' + downloads.filter((s) => s === 202).length + ' generating');
+
+  const urgent = shuffle(seated).slice(0, 2);
+  await pmap(urgent, 2, async (a) => {
+    await alloc('POST', `/applicants/${a.id}/admit-card/reissue`, a.token, { reason: 'PHOTO_UPDATE' });
+  });
+  await waitFor('bulk admit cards finish', async () => {
+    const progress = (await alloc('GET', `/admin/admit-cards/batches/${batchId}`, adminToken)).json;
+    return progress?.PENDING === 0;
+  }, 180000, 800);
+  await waitFor('urgent reissues finish', async () => {
+    const states = await pmap(urgent, 2, async (a) => (await alloc('GET', `/applicants/${a.id}/admit-card`, a.token)).json);
+    return states.every((s) => s?.status === 'READY' && s.version >= 2);
+  }, 60000, 500);
+
+  const cards = await pmap(seated, 20, async (a) => (await alloc('GET', `/applicants/${a.id}/admit-card`, a.token)).json);
+  seated.forEach((a, i) => {
+    const c = cards[i];
+    if (c?.status === 'READY') {
+      a.roll = c.rollNo;
+      a.shift = c.shift;
+      a.centreId = c.centreId;
+    }
+  });
+  const withRoll = seated.filter((a) => a.roll);
+  check('every seated candidate holds a READY admit card', withRoll.length === seated.length, `${withRoll.length} of ${seated.length}`);
+  check('roll numbers are unique', new Set(withRoll.map((a) => a.roll)).size === withRoll.length);
+  check('every card shows the seat the candidate was allocated', withRoll.every((a) => a.centreId === a.seat.centreId && a.shift === a.seat.shift));
+  check('the reissued cards are version 2 or later', cards.filter((c, i) => urgent.includes(seated[i] as Applicant)).every((c) => c?.version >= 2));
+  await auditOk('admit cards', alloc('GET', '/admin/audit/admit-cards', adminToken));
+}
+
+const keys: Record<number, ({ answer: string; dropped: boolean })[]> = {};
+
+function makeKeys(): void {
+  for (const shift of SHIFTS) {
+    keys[shift] = Array.from({ length: QUESTIONS }, () => ({ answer: pick(OPTIONS), dropped: false }));
+  }
+}
+
+function sheetAnswers(shift: number): (string | null)[] {
+  return Array.from({ length: QUESTIONS }, (_, q) => {
+    if (chance(0.12)) {
+      return null;
+    }
+    return chance(0.55) ? (keys[shift] as { answer: string }[])[q]?.answer ?? 'A' : pick(OPTIONS);
+  });
+}
+
+async function scans(): Promise<void> {
+  phase('Scenarios 7, 8 and 16: scan upload from three hubs, unreadable sheets and a corrupt file');
+  makeKeys();
+  const candidates = applicants.filter((a) => a.roll);
+  for (const a of candidates) {
+    const roll = rng();
+    a.kind = roll < 0.03 ? 'roll' : roll < 0.06 ? 'smudge' : roll < 0.075 ? 'corrupt' : 'ok';
+    a.answers = sheetAnswers(a.shift as number);
+  }
+  const special = candidates.filter((a) => a.kind !== 'ok');
+  const normal = candidates.filter((a) => a.kind === 'ok');
+  const hub1 = normal.filter((_, i) => i % 3 === 0);
+  const hub2 = normal.filter((_, i) => i % 3 === 1);
+  const hub3 = [...special, ...normal.filter((_, i) => i % 3 === 2)];
+
+  const bytesFor = (a: Applicant, index: number): Buffer => {
+    if (a.kind === 'roll') {
+      return encodeSheet({ roll: null, answers: a.answers as Mark[] });
+    }
+    if (a.kind === 'smudge') {
+      const answers = [...(a.answers as Mark[])];
+      answers[int(answers.length)] = '?';
+      return encodeSheet({ roll: a.roll as string, answers });
+    }
+    if (a.kind === 'corrupt') {
+      return Buffer.from(`not a scanned sheet, hub 3 file ${index}`);
+    }
+    return encodeSheet({ roll: a.roll as string, answers: a.answers as Mark[] });
+  };
+
+  const client = (hub: string) => new HubClient({ baseUrl: URLS.score, hubId: hub, token: signToken({ sub: hub, role: 'hub' }, SECRET) });
+  const sheets = (list: Applicant[]) => list.map((a, i) => bytesFor(a, i));
+  const s1 = sheets(hub1);
+  const s2 = sheets(hub2);
+  const s3 = sheets(hub3);
+
+  const first = await client('hub-1').uploadBatch(`hub-1-run-${SEED}`, s1, { dropConnectionAfter: Math.floor(s1.length / 2) });
+  check('hub 1 loses its connection part way', first.lostConnection, `${first.sent} of ${first.expected} sheets sent`);
+  const resumed = await client('hub-1').uploadBatch(`hub-1-run-${SEED}`, s1);
+  check('hub 1 resumes and sends only what was missing', resumed.alreadyThere === first.sent && resumed.sent === s1.length - first.sent, `${resumed.alreadyThere} already there, ${resumed.sent} sent`);
+
+  const second = await client('hub-2').uploadBatch(`hub-2-run-${SEED}`, s2, { flipBitOnFirstTry: (n) => n % 9 === 0 });
+  check('hub 2 damaged sheets are refused by checksum and sent again', second.sent === s2.length, `${second.rejectedForChecksum} refused and resent`);
+
+  const third = await client('hub-3').uploadBatch(`hub-3-run-${SEED}`, s3);
+  check('hub 3 uploads its batch', third.sent === s3.length);
+  const again = await client('hub-3').uploadBatch(`hub-3-run-${SEED}`, s3);
+  check('uploading the same batch a second time changes nothing', again.sent === 0 && again.alreadyThere === s3.length);
+  const copies = hub3.map((a, i) => ({ a, i })).filter(({ a }) => a.kind === 'ok').slice(0, 8).map(({ i }) => s3[i] as Buffer);
+  const resent = await client('hub-3').uploadBatch(`hub-3-resend-${SEED}`, copies);
+  check('the same scans sent again under a new batch id are not stored twice', resent.sent + resent.duplicatesAnswered === copies.length);
+
+  const expectedReview = special.filter((a) => a.kind === 'roll' || a.kind === 'smudge');
+  const expectedCorrupt = special.filter((a) => a.kind === 'corrupt');
+  await waitFor('every sheet is read, in review or quarantined', async () => {
+    const summary = (await score('GET', '/admin/scans/summary', adminToken)).json;
+    return summary?.RECEIVED === 0;
+  }, 180000, 1000);
+  let summary = (await score('GET', '/admin/scans/summary', adminToken)).json;
+  check('read sheets, review queue and quarantine hold exactly the right sheets', summary.READ === normal.length && summary.REVIEW === expectedReview.length && summary.QUARANTINED === expectedCorrupt.length, `${summary.READ} read, ${summary.REVIEW} in review, ${summary.QUARANTINED} quarantined`);
+
+  const items = (await score('GET', '/admin/review?status=OPEN&limit=1000', reviewerToken)).json as J[];
+  check('every unreadable sheet has one open review item', items.length === expectedReview.length);
+  for (const item of items) {
+    const owner = hub3[item.sheetNo - 1] as Applicant;
+    const res = await score('POST', `/admin/review/${item.id}/resolve`, reviewerToken, { rollNo: owner.roll, answers: owner.answers });
+    if (res.status !== 200) {
+      check(`review item ${item.id} resolved`, false, `status ${res.status} ${JSON.stringify(res.json)}`);
+    }
+  }
+  await waitFor('resolved sheets are read', async () => {
+    summary = (await score('GET', '/admin/scans/summary', adminToken)).json;
+    return summary.REVIEW === 0 && summary.RECEIVED === 0;
+  }, 60000, 800);
+  check('after review every sheet except the corrupt files is read', summary.READ === normal.length + expectedReview.length && summary.QUARANTINED === expectedCorrupt.length);
+  for (const a of expectedCorrupt) {
+    a.kind = 'corrupt';
+  }
+  await auditOk('scans', score('GET', '/admin/audit/scans', adminToken));
+}
+
+function applyKey(answers: (string | null)[], key: { answer: string; dropped: boolean }[]): { quarters: number; wrong: number } {
+  let quarters = 0;
+  let wrong = 0;
+  answers.forEach((given, i) => {
+    const k = key[i] as { answer: string; dropped: boolean };
+    if (k.dropped) {
+      quarters += 4;
+    } else if (given === null) {
+      quarters += 0;
+    } else if (given === k.answer) {
+      quarters += 4;
+    } else {
+      quarters -= 1;
+      wrong += 1;
+    }
+  });
+  return { quarters, wrong };
+}
+
+interface Expected {
+  a: Applicant;
+  quarters: number;
+  wrong: number;
+  norm: string;
+  rank: number;
+}
+
+function expectedResults(): Expected[] {
+  const included = applicants.filter((a) => a.roll && a.kind !== 'corrupt');
+  const rows = included.map((a) => ({ a, ...applyKey(a.answers as (string | null)[], keys[a.shift as number] as { answer: string; dropped: boolean }[]) }));
+  const stats = (values: Decimal[]) => {
+    const n = new D(values.length);
+    const mean = values.reduce((x, y) => x.plus(y), new D(0)).div(n);
+    const variance = values.reduce((x, y) => x.plus(y.minus(mean).pow(2)), new D(0)).div(n);
+    return { mean, sd: variance.sqrt() };
+  };
+  const overall = stats(rows.map((r) => new D(r.quarters).div(4)));
+  const perShift = new Map<number, { mean: Decimal; sd: Decimal }>();
+  for (const shift of SHIFTS) {
+    const inShift = rows.filter((r) => r.a.shift === shift);
+    if (inShift.length > 0) {
+      perShift.set(shift, stats(inShift.map((r) => new D(r.quarters).div(4))));
+    }
+  }
+  const withNorm = rows.map((r) => {
+    const s = perShift.get(r.a.shift as number) as { mean: Decimal; sd: Decimal };
+    const raw = new D(r.quarters).div(4);
+    const value = s.sd.isZero() ? overall.mean : overall.mean.plus(overall.sd.mul(raw.minus(s.mean)).div(s.sd));
+    return { ...r, norm: value.toDecimalPlaces(2, D.ROUND_HALF_UP).toFixed(2) };
+  });
+  return withNorm.map((r) => {
+    const better = withNorm.filter((o) => {
+      const on = Number(o.norm);
+      const rn = Number(r.norm);
+      return on > rn || (on === rn && o.wrong < r.wrong) || (on === rn && o.wrong === r.wrong && o.a.dob < r.a.dob);
+    }).length;
+    return { ...r, rank: better + 1 };
+  });
+}
+
+function marksOf(quarters: number): string {
+  const sign = quarters < 0 ? '-' : '';
+  const abs = Math.abs(quarters);
+  return `${sign}${Math.floor(abs / 4)}.${['00', '25', '50', '75'][abs % 4]}`;
+}
+
+async function marking(): Promise<void> {
+  phase('Scenario 10: the first answer key, then a revised key that rescores only what it changes');
+  const initial = await score('POST', '/admin/keys/initial', adminToken, {
+    reason: 'official key from the exam board',
+    shifts: SHIFTS.map((shift) => ({ shift, answers: (keys[shift] as { answer: string }[]).map((k) => k.answer) })),
+  });
+  check('initial key accepted', initial.status === 201, JSON.stringify(initial.json?.version ?? initial.json));
+  await waitFor('every sheet is scored against the first key', async () => {
+    const audit = (await score('GET', '/admin/audit/scoring', adminToken)).json;
+    return audit?.pendingScoring === 0 && audit?.openRuns === 0;
+  }, 150000, 1000);
+
+  const changes: J[] = [];
+  const touch = (shift: number, question: number, dropped: boolean) => {
+    const current = (keys[shift] as { answer: string; dropped: boolean }[])[question - 1] as { answer: string; dropped: boolean };
+    if (dropped) {
+      current.dropped = true;
+      changes.push({ shift, question, dropped: true });
+    } else {
+      const next = OPTIONS[(OPTIONS.indexOf(current.answer as 'A') + 1) % 4] as string;
+      current.answer = next;
+      changes.push({ shift, question, answer: next });
+    }
+  };
+  touch(2, 3, false);
+  touch(2, 7, false);
+  touch(3, 10, true);
+  const revision = await score('POST', '/admin/keys/revisions', adminToken, { reason: 'two answers corrected and one question dropped', changes });
+  check('revised key accepted', revision.status === 201, `shifts changed: 2 and 3, version ${revision.json?.version}`);
+  await waitFor('the revision finishes and normalisation is current', async () => {
+    const audit = (await score('GET', '/admin/audit/scoring', adminToken)).json;
+    const runs = (await score('GET', '/admin/revisions', adminToken)).json as J[];
+    return audit?.pendingScoring === 0 && audit?.openRuns === 0 && audit?.latestNormalisationCurrent === true && runs.every((r) => r.status === 'DONE');
+  }, 150000, 1000);
+  const audit = (await score('GET', '/admin/audit/scoring', adminToken)).json;
+  check('no sheet is scored against an older key than the newest', audit.scoresAgainstOlderKeyThanNewest === 0);
+  await auditOk('scoring', score('GET', '/admin/audit/scoring', adminToken));
+}
+
+let published: Expected[] = [];
+
+async function publish(): Promise<void> {
+  phase('Scenario 12: results go live at the published minute, with independently computed marks and ranks');
+  const expected = expectedResults();
+  const included = new Map(expected.map((e) => [e.a.id, e]));
+  await waitFor('results are ready to be staged', async () => (await results('GET', '/admin/results/readiness', adminToken)).json?.canStage === true, 120000, 1000);
+
+  const sample = shuffle(expected).slice(0, Math.min(10, expected.length));
+  const lookup = (e: { a: Applicant }, dob = e.a.dob) => results('GET', `/results/lookup?rollNo=${e.a.roll}&dob=${dob}`);
+  const before = await Promise.all(sample.map((e) => lookup(e)));
+  check('nothing is published before a revision is staged', before.every((r) => r.status === 404));
+
+  await setClockOffset(redis, 0);
+  await sleep(900);
+  const publishAt = new Date(Date.now() + 120000);
+  const staged = await results('POST', '/admin/results/revisions', adminToken, { publishAt: publishAt.toISOString(), reason: 'first publication' });
+  check('results staged for a minute two minutes from now', staged.status === 201, JSON.stringify(staged.json));
+
+  await setClockTo(redis, new Date(publishAt.getTime() - 2000));
+  await sleep(1200);
+  const early = await Promise.all(sample.map((e) => lookup(e)));
+  check('two seconds before the minute nobody can see a result', early.every((r) => r.status === 404));
+
+  await setClockTo(redis, new Date(publishAt.getTime() + 1000));
+  await sleep(1200);
+  const served = await pmap(expected, 20, async (e) => ({ e, res: await lookup(e) }));
+  check('at the minute every candidate with a sheet gets a result', served.every(({ res }) => res.status === 200), `${served.filter(({ res }) => res.status === 200).length} of ${served.length}`);
+  const wrongRaw = served.filter(({ e, res }) => res.json?.rawMarks !== marksOf(e.quarters)).length;
+  const wrongNorm = served.filter(({ e, res }) => res.json?.normalisedMarks !== e.norm).length;
+  const wrongRank = served.filter(({ e, res }) => res.json?.rank !== e.rank).length;
+  check('raw marks match an independent recount of every sheet', wrongRaw === 0, `${wrongRaw} differ`);
+  check('normalised marks match an independent calculation', wrongNorm === 0, `${wrongNorm} differ`);
+  check('ranks match an independent ranking, ties included', wrongRank === 0, `${wrongRank} differ`);
+  check('every answer says how many candidates were ranked', served.every(({ res }) => res.json?.outOf === expected.length));
+  const wrongDob = await Promise.all(sample.map((e) => lookup(e, '1980-01-01')));
+  check('a wrong date of birth never returns a result', wrongDob.every((r) => r.status === 404));
+  const noSheet = applicants.filter((a) => a.roll && !included.has(a.id));
+  const missing = await Promise.all(noSheet.map((a) => lookup({ a })));
+  check('a candidate whose sheet could not be read gets no result', missing.every((r) => r.status === 404), `${noSheet.length} such candidates`);
+  await auditOk('results', results('GET', '/admin/audit/results', adminToken));
+  published = expected;
+}
+
+async function objectionsAndRefunds(): Promise<void> {
+  phase('Scenario 9: objections, fees, one ruling each, and a refund exactly once');
+  const pool = shuffle(published).slice(0, Math.max(6, Math.floor(published.length * 0.15)));
+  const raised: { e: Expected; id: string; paymentId?: string }[] = [];
+  await pmap(pool, 8, async (e) => {
+    const res = await score('POST', '/objections', e.a.token, { questionNo: 1 + int(QUESTIONS), reason: 'my answer matches the printed solution' });
+    if (res.status === 201 || res.status === 200) {
+      raised.push({ e, id: res.json.id });
+    }
+  });
+  check('every objection was recorded', raised.length === pool.length, `${raised.length} raised`);
+  const twice = await score('POST', '/objections', (raised[0] as { e: Expected }).e.a.token, { questionNo: 1, reason: 'again' });
+  say(`a second objection on a question already objected to answers ${twice.status}`);
+
+  const half = Math.floor(raised.length / 2);
+  const groups = [
+    { members: raised.slice(0, half), faults: { callbackCopies: 2, lateCallbackCopies: 1 } },
+    { members: raised.slice(half), faults: { dropCallbacks: true } },
+  ];
+  for (const group of groups) {
+    await setFaults(group.faults);
+    await pmap(group.members, 8, async (o) => {
+      const res = await reg('POST', `/objections/${o.id}/fee-payment`, o.e.a.token);
+      o.paymentId = res.json?.paymentId;
+      if (o.paymentId) {
+        await payAtGateway(o.paymentId, 'SUCCEEDED');
+      }
+    });
+    await setFaults({});
+  }
+  await gw('POST', '/control/flush-late');
+  await waitFor('every objection fee is paid', async () => {
+    const waiting = (await score('GET', '/admin/objections?status=AWAITING_FEE&limit=1000', reviewerToken)).json as J[];
+    return waiting.length === 0;
+  }, 150000, 1500);
+  const paid = (await score('GET', '/admin/objections?status=PAID&limit=1000', reviewerToken)).json as J[];
+  check('all fees arrived exactly once and every objection is waiting for a ruling', paid.length === raised.length);
+
+  await setFaults({ holdRefundMs: 4500 });
+  const decisions = shuffle(raised).map((o, i) => ({ o, uphold: i % 2 === 0 }));
+  await pmap(decisions, 8, async ({ o, uphold }) => {
+    const body = { decision: uphold ? 'UPHOLD' : 'REJECT', note: 'checked against the printed solution' };
+    const pair = await Promise.all([score('POST', `/admin/objections/${o.id}/ruling`, reviewerToken, body), score('POST', `/admin/objections/${o.id}/ruling`, reviewerToken, body)]);
+    const created = pair.filter((r) => r.status === 201).length;
+    const replayed = pair.filter((r) => r.status === 200).length;
+    if (created !== 1 || replayed !== 1) {
+      check(`ruling on ${o.id} is recorded once when sent twice at the same time`, false, pair.map((r) => r.status).join(','));
+    }
+    const opposite = await score('POST', `/admin/objections/${o.id}/ruling`, reviewerToken, { decision: uphold ? 'REJECT' : 'UPHOLD', note: 'changed my mind' });
+    if (opposite.status !== 409) {
+      check(`the opposite ruling on ${o.id} is refused`, false, `status ${opposite.status}`);
+    }
+  });
+  const failedBefore = checks.filter((c) => !c.ok).length;
+  say('rulings sent twice at once, then the opposite ruling tried on each');
+  await sleep(7000);
+  await setFaults({});
+
+  const upheld = decisions.filter((d) => d.uphold);
+  const rejected = decisions.filter((d) => !d.uphold);
+  await waitFor('every upheld objection is refunded', async () => {
+    const done = (await reg('GET', '/admin/refunds?status=SUCCEEDED&limit=1000', adminToken)).json as J[];
+    return done.length >= upheld.length;
+  }, 150000, 1500);
+  const refunds = (await reg('GET', '/admin/refunds?limit=1000', adminToken)).json as J[];
+  check('one refund per upheld objection and none for the others', refunds.length === upheld.length && refunds.every((r) => r.status === 'SUCCEEDED'), `${refunds.length} refunds for ${upheld.length} upheld`);
+  const ledger = (await gw('GET', '/control/ledger')).json;
+  check('the gateway refunded each upheld fee exactly once', upheld.every(({ o }) => ledger.refunds[o.paymentId as string] === 1));
+  check('the gateway refunded the full fee each time', upheld.every(({ o }) => ledger.refundedPaise[o.paymentId as string] === 10000));
+  check('the gateway refunded nothing for rejected objections', rejected.every(({ o }) => ledger.refunds[o.paymentId as string] === undefined));
+  check('no ruling anywhere was recorded twice or contradicted', failedBefore === checks.filter((c) => !c.ok).length);
+  await auditOk('refunds', reg('GET', '/admin/audit/refunds', adminToken));
+  await auditOk('objections', score('GET', '/admin/audit/objections', adminToken));
+}
+
+async function main(): Promise<void> {
+  const started = Date.now();
+  console.log('ParikshaHub scenario runner');
+  await preflight();
+  await registerAndPay();
+  await allocate();
+  await admitCards();
+  await scans();
+  await marking();
+  await publish();
+  await objectionsAndRefunds();
+  phase('Final audits');
+  await auditOk('fees', reg('GET', '/admin/audit/fees', adminToken));
+  await auditOk('allocation', alloc('GET', '/admin/audit/allocation', adminToken));
+  await auditOk('admit cards', alloc('GET', '/admin/audit/admit-cards', adminToken));
+  await auditOk('scans', score('GET', '/admin/audit/scans', adminToken));
+  await auditOk('scoring', score('GET', '/admin/audit/scoring', adminToken));
+  await auditOk('results', results('GET', '/admin/audit/results', adminToken));
+  await setClockOffset(redis, 0);
+  await redis.quit();
+  const failed = checks.filter((c) => !c.ok);
+  console.log(`\n${checks.length - failed.length} of ${checks.length} checks passed in ${Math.round((Date.now() - started) / 1000)} s (seed ${SEED}, ${COUNT} applicants)`);
+  for (const f of failed) {
+    console.log(`  FAILED: ${f.name} ${f.detail}`);
+  }
+  process.exit(failed.length === 0 ? 0 : 1);
+}
+
+main().catch(async (err) => {
+  console.error('\nThe runner stopped on an error:', err);
+  await setClockOffset(redis, 0).catch(() => undefined);
+  process.exit(3);
+});
