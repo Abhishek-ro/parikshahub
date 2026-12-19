@@ -1,0 +1,165 @@
+# ParikshaHub: decisions (draft v1)
+
+Written Sat 19 Dec 2026 for the Algohire take-home. Deadline is Sun 20 Dec, 5 pm IST. This is a draft. Anything I am unsure about is in section 3 and needs a yes or a change.
+
+## Needs a yes before I build
+
+1. Allocation is round based: all first preferences first, then second, then third (section 3, row 4).
+2. For payments, the status query decides and the callback only triggers a check (row 3).
+3. Unreadable sheets block normalisation and publication, not raw scoring (row 11).
+4. Standard deviation is population, not sample (row 9).
+5. SMS goes up to its limit, the rest goes by WhatsApp (row 1).
+
+## 0. What I am working with
+
+- Dev machine has 6 GB RAM and Docker gets about 3 GB. Default scale is 50,000 applicants. Full scale (9 lakh) is a flag. Every number in the docs says which scale it came from.
+- No deployment. Everything runs locally from one `docker compose up`.
+- About 30 hours including sleep. I will not finish everything. Section 7 says what is planned and what is not.
+
+## 1. Build order and why
+
+1. Payments, gateway simulator, outbox, scenario runner skeleton (scenario 1). Money bugs are the worst kind, and this forces the event plumbing to exist early.
+2. Allocation (2). Biggest invariant surface: seats, one seat each, same result on rerun.
+3. Admit card worker (4, 6). Shows queues, killing a worker, and the status read model.
+4. Scan upload (7). Idempotent ingestion by content.
+5. Scoring, key revision, normalisation (10). Hardest logic. Invariants 4 and 5.
+6. Results read model and clock-gated publication (12).
+7. Objections and refunds (9), corrupt sheet (16).
+8. Random-sequence tests for invariants 2 to 4, small load test.
+9. If ahead: 5, then 3, then 11, then 13.
+
+## 2. Requirements I derived
+
+- R1. One exam fee per applicant. Waiver for eligible applicants. A refund happens at most once per upheld objection.
+- R2. A slot is a centre plus a shift. Each slot has total seats, ground-floor seats and scribes. The seat limit is enforced by the database.
+- R3. Every candidate gets one seat or an explicit UNALLOCATED flag. Never silently nothing.
+- R4. Allocation is a function of its input plus the ordered list of earlier runs. Same input, same output.
+- R5. Admit cards have versions. Only the latest is valid. A QR check shows valid or invalid and no personal details.
+- R6. Hubs upload at least once, so ingestion has to be idempotent by content.
+- R7. Marks are derived data. Every mark must point to a sheet image, a key version and a normalisation version.
+- R8. Published results never change. A correction is a new numbered revision with a reason.
+- R9. Time is injected. Publication is gated by the clock when a lookup happens.
+- R10. Vendors get messages at least once. Our side dedupes by (candidate, kind, revision, channel).
+- R11. Departments get signed, numbered notifications and can catch up after being down.
+- R12. A candidate only ever sees their own data.
+
+## 3. Conflicts and open questions
+
+| # | Conflict or gap | What I decided |
+|---|---|---|
+| 1 | SMS vendor takes 100 per second, but 9 lakh messages are wanted in 30 minutes. 100 x 1800 s is 180,000, and 2% drop. SMS can cover 20% at best. | SMS up to its limit, the rest by WhatsApp. No delivery receipt after a set time moves that candidate to the other channel. The result lookup page is always there. IT cell should be told the numbers do not fit. |
+| 2 | Chairman wants results never wrong, but corrections will happen. | Published rows are never edited. A correction is a new revision with a required reason. Wrong results are reduced by checking invariant 6 before staging, not by promising there will be no correction. |
+| 3 | Gateway callback and status query can disagree. | The query decides. A callback only triggers a query. SUCCESS is recorded only when the query says SUCCESS. Callback says success and query says failed: payment goes to DISPUTED, no money state changes, finance resolves it. |
+| 4 | "By district preference, then application time" can be read two ways. | Round based. Round 1 is everyone's first preference in application time order, then round 2, then round 3. It gives the most people their first choice. The other reading (serial by time) is simpler but favours early applicants over preference. Needs confirmation. |
+| 5 | Accessibility seats are scarce, normal fairness order could use them up. | Accessibility candidates are allocated first in their own pass, then everyone else, same rounds. |
+| 6 | A candidate's 3 districts may all be full. | Round 4: any district with free seats, lowest district id first, flagged outside_preference. If still nothing, UNALLOCATED and shown to admins. |
+| 7 | "Rerun gives the same result" versus "a centre cancels and only its people move". | A cancellation is a new incremental run that only touches that centre's candidates, using the same rules on remaining free seats. "Same data" means same inputs plus the same ordered runs. |
+| 8 | Shift choice is not specified, and normalisation assumes shifts are comparable. | Candidates do not pick. Shift comes from a hash of the applicant id, so each shift is a comparable pool. If that slot is full, the next shift. |
+| 9 | Sample or population standard deviation. | Population (divide by N). We have every candidate, not a sample. Stored in normalisation version v1. |
+| 10 | Full ties after wrong answers and date of birth. | Same rank. Order inside the tie is by applicant id. The board should confirm. |
+| 11 | When must scoring wait for unreadable sheets. | Raw scoring of readable sheets never waits. Normalisation and publication wait, because shift mean and SD need every sheet in that shift. |
+| 12 | Same candidate, two different images. | First one wins. The second goes to the review queue as a conflict. Never overwritten. |
+| 13 | Dropped question details. | Everyone in that shift gets +1, including blank and wrong. It is not counted as a wrong answer for tie-breaks. |
+| 14 | Selection rules (posts, vacancies, reservation) are not given. | Out of scope for now. Departments get merit rank and revisions only. |
+| 15 | Fee waiver: who decides eligibility. | Assume eligibility is verified outside and arrives as a flag on the application. |
+
+## 4. Services and workers
+
+Every service has an api process and a worker process, from one shared image with different start commands. That way I can stop or scale one without the other.
+
+| Service | Owns | Worker does |
+|---|---|---|
+| registration | applicants, applications, fee payments, objection payments, refunds | outbox relay, gateway status sweeper, refund sender |
+| allocation | centres, slots, runs, seats, admit cards, QR verify read model | allocation runs, bulk card generation, urgent card queue |
+| scoring | sheet batches and images, review queue, keys, scores, normalisation, objections, revision runs | ingest, score, rescore, normalise |
+| results | result revisions, merit list, publish schedule, lookup read model, department feed state | staging, publishing |
+| notifications | vendor sends, dedupe rows, department deliveries | sms, whatsapp, department queues |
+| simulators | gateway, SMS, WhatsApp, scanning hub, department endpoint | n/a, one container with route groups and fault switches |
+
+Services talk only through events. Allocation keeps its own copy of applicant data built from registration events. Nobody reads another service's database.
+
+## 5. Decision records
+
+**D1. Events go through a transactional outbox into Redis Streams.**
+State change and event row are written in one database transaction. A relay (uses `FOR UPDATE SKIP LOCKED`, so two copies are safe) copies rows to a stream per service and marks them sent. A crash between copy and mark sends a duplicate, so every consumer dedupes by event id in an inbox table, in the same transaction as its own effect. Redis runs with AOF on, but Redis is not the record. Outbox rows are never deleted, so streams and read models can be rebuilt. Cost: more tables and inbox code in every consumer.
+
+**D2. Jobs in BullMQ, events in Streams.**
+Events need many readers and replay, which consumer groups give. Jobs need retries with back-off, rate limits, delays and separate queues, which BullMQ gives. Two systems on one Redis, but they do different jobs. A job that fails past its attempts goes to a named dead-letter queue and raises an alert event.
+
+**D3. One Postgres container, one database and one login per service.**
+A login cannot connect to another service's database. So "no service reads another's database" is a permission, not a promise. Migrations are Drizzle, one folder per service.
+
+**D4. Unique constraints are the real guard.**
+One non-failed fee payment per applicant. One refund per objection. One seat per applicant. One score per (sheet, key version). One card per (applicant, version). One notification per (candidate, kind, revision, channel). Code checks first to give nice errors, but the constraint decides any race.
+
+**D5. Payments.**
+The create call carries an idempotency key. A callback is checked by signature, deduped by gateway event id, and only triggers a status query. State only moves forward, with `UPDATE ... WHERE status = 'PENDING'`. A payment that is stuck pending stops the applicant starting a second attempt until the sweeper resolves it. That makes some people wait, and it prevents double charges. A refund row is created with a unique objection id, and the refund id is the gateway idempotency key.
+
+**D6. Allocation.**
+In memory, deterministic, written in batches. Order: accessibility pass, then normal pass. Inside each pass, rounds by preference rank, inside a round by application time, then applicant id. Each slot has `CHECK (allocated <= seats)` as a backstop. One run at a time through an advisory lock. Each run stores a hash of its input, so a rerun can be compared and must match. Cancellation is an incremental run that moves only that centre's candidates.
+
+**D7. Admit cards.**
+One PDF per candidate in object storage at a fixed key per (applicant, version), so a retry overwrites the same object. The bulk run is cut into chunks of 500 candidates. A chunk job upserts per candidate, so when a worker is killed its chunk is redelivered and finishes with no gaps and no duplicates. Urgent reissues have their own queue and their own worker, so a bulk backlog cannot delay them. The QR holds a signed token. The verify page shows valid or invalid plus centre and shift, nothing personal.
+
+**D8. Scan ingestion.**
+Hubs upload with a batch id and a checksum per sheet. The server says which sheets it already has, so a broken upload resumes from there. The same batch twice does nothing. Sheet rows have unique (hub, batch, sheet number) and unique content hash. An unreadable sheet goes to the review queue and everything else keeps going. A corrupt file is retried with back-off, then quarantined with an alert event. It never blocks others because each sheet is its own job.
+
+**D9. Scoring uses integers.**
+Quarter points: correct +4, wrong -1, blank 0, dropped +4. Divide by 4 only for display and normalisation. Keys are data: key versions and key rows are append-only, a revision is a new version. A score row exists per (sheet, key version) with sheet id, key version, quarters, correct and wrong counts. That is the trace for invariant 5. A rescore stores the per-question differences against the old score, so a candidate can see why marks changed.
+
+**D10. Normalisation.**
+Decimal arithmetic (decimal.js), population SD, rounded half up to 2 places at the very end only. Shift means, shift SDs, overall mean and overall SD are stored as a normalisation version with a formula id. Only candidates with a scored sheet count in the means.
+
+**D11. Key revision is a saga driven by events.**
+KeyRevisionPublished, then rescore chunks (only shifts whose key changed), then normalisation recompute, then results staged. Each step is idempotent and its state is stored in a revision_runs table. A failed step retries with back-off, then the run shows FAILED at that step and alerts. Nothing is republished until every step is done. The old published revision stays live in the meantime.
+
+**D12. Publication.**
+Results are staged ahead of time, after a check that every sheet is scored against the final key (invariant 6). Lookups are only answered when clock now is at or after the publish time. So nothing leaks early and everyone flips together, whichever instance answers. Published rows are never updated. A lookup needs roll number plus date of birth and returns only that candidate's data. It is served from Redis plus the results database. Stopping the scoring services does not touch this path.
+
+**D13. Time is injected.**
+One clock library in every service. The offset lives in Redis and is set through an admin endpoint. Business deadlines and the publish minute use it. BullMQ delays and TTLs use real time. That is a known limitation.
+
+**D14. Notifications.**
+One row per (candidate, kind, revision, channel), written before sending. SMS is limited to 100 per second by a queue rate limit. Delivery receipts update the row. No receipt after a set time moves the candidate to the next channel. If a vendor has no idempotency key, a perfect no-duplicate guarantee is not possible. I write the attempt first, and on retry I check the vendor's message reference before sending again. The remaining risk is a crash between the send and the write. It goes in the known limitations.
+
+**D15. Event versions.**
+Every event has type and version from day one. Consumers keep upcasters from old shapes to the current one. A message with a newer version than the consumer knows is parked, not crashed on.
+
+**D16. Tracing.**
+A trace id goes on every request, job and event, and into structured logs. A small script prints one trace across containers. No tracing stack because of the RAM limit.
+
+**D17. Auth.**
+Signed tokens with roles: candidate, reviewer, admin, department, ops. A candidate only gets their own rows. Demo logins are seeded. Dev secrets are fake and live in `.env.example`.
+
+## 6. Dev setup on this machine
+
+While building, Postgres, Redis and the S3 store run in Docker and the Node services run locally. The full compose stack runs for scenario runs. I check at the end of setup that the full stack fits in memory, and again after the admit card slice.
+
+S3 store is SeaweedFS. MinIO stopped publishing its community Docker image in October 2025, so a fresh clone could not pull it. The storage code uses the plain S3 client with an endpoint setting, so swapping to another store is a config change.
+
+## 7. Scenario plan
+
+| # | Scenario | Plan |
+|---|---|---|
+| 1 | Payment timeout and duplicate callbacks | Build, slice 1 |
+| 2 | Allocation for the full applicant set | Build, slice 2 (50k default, full as a flag) |
+| 3 | Centre cancels three days before | If ahead |
+| 4 | Admit cards, worker killed halfway | Build, slice 3 |
+| 5 | Photo update jumps the queue | If ahead, cheap because the urgent queue exists |
+| 6 | Many downloads while generating | Comes with slice 3 (status endpoint) |
+| 7 | Hub upload resume and duplicate batch | Build, slice 4 |
+| 8 | Review queue for unreadable sheets | Partly with slices 4 and 5 |
+| 9 | Objections and refund once | Build |
+| 10 | Revised key and rescoring | Build |
+| 11 | Scoring worker crash during rescoring | If ahead, the chunk design already allows it |
+| 12 | Results live at the minute, scoring stopped | Build |
+| 13 | SMS vendor limits and drops | If ahead |
+| 14 | Corrected revision to departments | Design allows it, not planned |
+| 15 | Late offline attendance | Not planned |
+| 16 | Corrupt sheet in the queue | Build |
+| 17 | Event changes shape | Versions are in the envelope, demo only if time |
+| 18 | Rebuild the merit list | Design allows it (append-only revisions), not planned |
+
+## 8. Where I used AI
+
+Filled in at the end, with what I checked and how.

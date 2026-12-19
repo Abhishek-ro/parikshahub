@@ -1,0 +1,17 @@
+CREATE ROLE registration LOGIN PASSWORD 'registration';
+CREATE ROLE allocation LOGIN PASSWORD 'allocation';
+CREATE ROLE scoring LOGIN PASSWORD 'scoring';
+CREATE ROLE results LOGIN PASSWORD 'results';
+CREATE ROLE notifications LOGIN PASSWORD 'notifications';
+
+CREATE DATABASE registration OWNER registration;
+CREATE DATABASE allocation OWNER allocation;
+CREATE DATABASE scoring OWNER scoring;
+CREATE DATABASE results OWNER results;
+CREATE DATABASE notifications OWNER notifications;
+
+REVOKE CONNECT ON DATABASE registration FROM PUBLIC;
+REVOKE CONNECT ON DATABASE allocation FROM PUBLIC;
+REVOKE CONNECT ON DATABASE scoring FROM PUBLIC;
+REVOKE CONNECT ON DATABASE results FROM PUBLIC;
+REVOKE CONNECT ON DATABASE notifications FROM PUBLIC;
