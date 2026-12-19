@@ -22,7 +22,10 @@
     "dev:scoring": "tsx src/services/scoring/server.ts",
     "dev:scoring-worker": "tsx src/services/scoring/worker.ts",
     "dev:scan-worker": "tsx src/services/scoring/scanWorker.ts",
-    "dev:score-worker": "tsx src/services/scoring/scoreWorker.ts"
+    "dev:score-worker": "tsx src/services/scoring/scoreWorker.ts",
+    "generate:results": "drizzle-kit generate --config drizzle.results.config.ts",
+    "dev:results": "tsx src/services/results/server.ts",
+    "dev:results-worker": "tsx src/services/results/worker.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1194.0",

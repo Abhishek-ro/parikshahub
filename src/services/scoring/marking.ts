@@ -630,8 +630,12 @@ export class MarkService {
                 'keyVersion', ns.key_version,
                 'normalisationVersion', ns.norm_version,
                 'rawMarks', to_char(ns.raw_quarters / 4.0, 'FM9990.00'),
+                'rawQuarters', ns.raw_quarters,
+                'wrongAnswers', sc.wrong,
                 'normalisedMarks', ns.normalised::text)
-       FROM normalised_scores ns LEFT JOIN candidates c ON c.roll_no = ns.roll_no
+       FROM normalised_scores ns
+       JOIN scores sc ON sc.sheet_id = ns.sheet_id AND sc.key_version = ns.key_version
+       LEFT JOIN candidates c ON c.roll_no = ns.roll_no
        WHERE ns.norm_version = $1`,
       [nextVersion, currentTraceId() ?? newTraceId(), now],
     );
