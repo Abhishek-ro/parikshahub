@@ -74,23 +74,39 @@ interface Call {
   json: J;
 }
 
+let repeatedAfterDrop = 0;
+
+const DROPPED = new Set(['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
+
 async function call(base: string, method: string, path: string, token?: string, body?: unknown): Promise<Call> {
-  const res = await fetch(`${base}${path}`, {
-    method,
-    headers: {
-      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await res.text();
-  let json: J = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = text;
+  const mayRepeat = !(method === 'POST' && path === '/applicants');
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const res = await fetch(`${base}${path}`, {
+        method,
+        headers: {
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const text = await res.text();
+      let json: J = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = text;
+      }
+      return { status: res.status, json };
+    } catch (err) {
+      const code = String((err as { cause?: { code?: string } }).cause?.code ?? '');
+      if (!mayRepeat || !DROPPED.has(code) || attempt >= 5) {
+        throw new Error(`${method} ${base}${path} failed: ${(err as Error).message} ${code}`);
+      }
+      repeatedAfterDrop += 1;
+      await sleep(200 * attempt);
+    }
   }
-  return { status: res.status, json };
 }
 
 const reg = (m: string, p: string, t?: string, b?: unknown) => call(URLS.reg, m, p, t, b);
@@ -813,6 +829,9 @@ async function main(): Promise<void> {
   await setClockOffset(redis, 0);
   await redis.quit();
   const failed = checks.filter((c) => !c.ok);
+  if (repeatedAfterDrop > 0) {
+    console.log(`\n${repeatedAfterDrop} requests were sent again after the connection was dropped on the way (the runner does this for everything except registering a new applicant)`);
+  }
   console.log(`\n${checks.length - failed.length} of ${checks.length} checks passed in ${Math.round((Date.now() - started) / 1000)} s (seed ${SEED}, ${COUNT} applicants)`);
   for (const f of failed) {
     console.log(`  FAILED: ${f.name} ${f.detail}`);
