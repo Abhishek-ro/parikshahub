@@ -17,7 +17,11 @@
     "dev:allocation": "tsx src/services/allocation/server.ts",
     "dev:allocation-worker": "tsx src/services/allocation/worker.ts",
     "dev:allocation-cards": "tsx src/services/allocation/cardWorker.ts",
-    "check:s3": "tsx scripts/checkS3.ts"
+    "check:s3": "tsx scripts/checkS3.ts",
+    "generate:scoring": "drizzle-kit generate --config drizzle.scoring.config.ts",
+    "dev:scoring": "tsx src/services/scoring/server.ts",
+    "dev:scoring-worker": "tsx src/services/scoring/worker.ts",
+    "dev:scan-worker": "tsx src/services/scoring/scanWorker.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1194.0",

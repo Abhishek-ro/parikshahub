@@ -1,7 +1,7 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import jwt from 'jsonwebtoken';
 
-export type Role = 'candidate' | 'reviewer' | 'admin' | 'department' | 'ops';
+export type Role = 'candidate' | 'reviewer' | 'admin' | 'department' | 'ops' | 'hub';
 
 export interface AuthClaims {
   sub: string;
@@ -16,7 +16,7 @@ declare global {
   }
 }
 
-const ROLES: Role[] = ['candidate', 'reviewer', 'admin', 'department', 'ops'];
+const ROLES: Role[] = ['candidate', 'reviewer', 'admin', 'department', 'ops', 'hub'];
 
 export function signToken(claims: AuthClaims, secret: string, expiresInSeconds = 86400): string {
   return jwt.sign({ sub: claims.sub, role: claims.role }, secret, { expiresIn: expiresInSeconds });

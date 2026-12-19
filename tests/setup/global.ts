@@ -4,9 +4,11 @@ import { createPool } from '../../src/common/db.js';
 import { runMigrations } from '../../src/common/migrate.js';
 import {
   ALLOCATION_TEST_DB_NAME,
+  SCORING_TEST_DB_NAME,
   TEST_DB_NAME,
   adminUrl,
   allocationTestDbUrl,
+  scoringTestDbUrl,
   testDbUrl,
 } from './env.js';
 
@@ -22,11 +24,13 @@ export default async function setup(): Promise<void> {
   await admin.connect();
   await ensureDatabase(admin, TEST_DB_NAME, 'registration');
   await ensureDatabase(admin, ALLOCATION_TEST_DB_NAME, 'allocation');
+  await ensureDatabase(admin, SCORING_TEST_DB_NAME, 'scoring');
   await admin.end();
 
   const targets = [
     { url: testDbUrl(), folder: 'registration' },
     { url: allocationTestDbUrl(), folder: 'allocation' },
+    { url: scoringTestDbUrl(), folder: 'scoring' },
   ];
   for (const target of targets) {
     const pool = createPool(target.url, 2);

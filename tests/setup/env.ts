@@ -1,5 +1,6 @@
 export const TEST_DB_NAME = process.env.TEST_DB_NAME ?? 'registration_test';
 export const ALLOCATION_TEST_DB_NAME = process.env.ALLOCATION_TEST_DB_NAME ?? 'allocation_test';
+export const SCORING_TEST_DB_NAME = process.env.SCORING_TEST_DB_NAME ?? 'scoring_test';
 
 export function adminUrl(): string {
   return process.env.PG_ADMIN_URL ?? 'postgres://postgres:postgres@localhost:5432/postgres';
@@ -16,5 +17,12 @@ export function allocationTestDbUrl(): string {
   return (
     process.env.TEST_ALLOCATION_DB_URL ??
     `postgres://allocation:allocation@localhost:5432/${ALLOCATION_TEST_DB_NAME}`
+  );
+}
+
+export function scoringTestDbUrl(): string {
+  return (
+    process.env.TEST_SCORING_DB_URL ??
+    `postgres://scoring:scoring@localhost:5432/${SCORING_TEST_DB_NAME}`
   );
 }

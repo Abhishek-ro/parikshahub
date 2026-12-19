@@ -1,0 +1,41 @@
+import { OffsetClock } from '../../common/clock.js';
+import { createPool } from '../../common/db.js';
+import { createLogger } from '../../common/logger.js';
+import { startRelay } from '../../common/outbox.js';
+import { createRedis } from '../../common/redis.js';
+import { dbUrl, redisUrl, streamName } from '../../common/services.js';
+import { startConsumer } from '../../common/streams.js';
+import { createObjectStore } from '../../common/objectStore.js';
+import { loadScanConfig } from './config.js';
+import { createScanQueue, ScanService } from './scan.js';
+
+const logger = createLogger('scoring-worker');
+const pool = createPool(dbUrl('scoring'));
+const redis = createRedis(redisUrl());
+const clock = new OffsetClock(redis);
+await clock.start();
+const store = createObjectStore();
+const scanConfig = loadScanConfig();
+const queue = createScanQueue(scanConfig);
+const scan = new ScanService({ pool, clock, logger, store, config: scanConfig, queue });
+
+startRelay({
+  pool,
+  redis,
+  producer: 'scoring',
+  stream: streamName('scoring'),
+  logger,
+});
+
+startConsumer({
+  redis,
+  stream: streamName('allocation'),
+  group: 'scoring',
+  consumer: `scoring-${process.pid}`,
+  logger,
+  handler: async (event) => {
+    await scan.handleAllocationEvent(event);
+  },
+});
+
+logger.info('scoring worker started');

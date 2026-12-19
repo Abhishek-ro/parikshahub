@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { Queue, Worker, type ConnectionOptions } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import type { Clock } from '../../common/clock.js';
+import { bullConnection } from '../../common/bull.js';
 import { env, envInt } from '../../common/config.js';
 import { tx, type Pool } from '../../common/db.js';
 import { HttpError } from '../../common/http.js';
@@ -47,16 +48,6 @@ export function loadCardConfig(): CardConfig {
     cardDelayMs: envInt('ADMIT_CARD_DELAY_MS', 0),
     crashAfter: crash > 0 ? crash : null,
     requeueAfterMs: envInt('ADMIT_REQUEUE_AFTER_MS', 60000),
-  };
-}
-
-export function bullConnection(url = redisUrl()): ConnectionOptions {
-  const parsed = new URL(url);
-  return {
-    host: parsed.hostname,
-    port: Number(parsed.port || 6379),
-    username: parsed.username || undefined,
-    password: parsed.password || undefined,
   };
 }
 

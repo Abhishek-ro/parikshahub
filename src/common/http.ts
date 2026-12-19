@@ -61,6 +61,11 @@ export function errorHandler(logger: Logger): ErrorRequestHandler {
       res.status(400).json({ error: 'invalid request', code: 'validation', issues: err.issues });
       return;
     }
+    const status = (err as { status?: unknown }).status;
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      res.status(status).json({ error: String((err as { type?: unknown }).type ?? 'bad request'), code: 'bad_request' });
+      return;
+    }
     logger.error({ err }, 'unhandled error');
     res.status(500).json({ error: 'internal error' });
   };
