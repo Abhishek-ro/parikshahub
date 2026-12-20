@@ -230,7 +230,7 @@ This section is about how I built this, because the brief asks for it.
 **What I decided.** The scope (the minimum scenarios first, then the extras that were cheap), the order of work, and what to leave out. I also took the open questions in the brief and made the calls in `decisions.md`. Five of those decisions were never confirmed by anyone else, they are listed at the top of that file and in solution.md section 6.
 
 **How I checked it.** I did not trust code just because it looked right.
-- Every slice had tests that I ran and committed before the next one. 230 tests at the end (219 first, then 11 random sequence tests for allocation and uploads).
+- Every slice had tests that I ran and committed before the next one. 232 tests at the end (219 first, then 11 random sequence tests for allocation and uploads, then the tests for the reason a candidate sees when marks change).
 - A random test runs hundreds of random operations with duplicated, late and reordered events, then checks every invariant by recomputing marks and ranks independently.
 - I broke the code on purpose (clock gate, tie-break, refund key, inbox dedupe, grace period, dropped question marking) to see if the checks notice. The random test missed some of them completely and caught others on only a few seeds. The full list is in solution.md section 9.
 - The scenario runner runs against the real Docker stack and checks the gateway's own ledger, not only our database.

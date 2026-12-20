@@ -114,7 +114,7 @@ npm run infra:up
 npm test
 ```
 
-About 230 tests in 23 files. Three random test files: one fires duplicated, late and reordered events at the system and checks every invariant after each run, one runs random allocation, rerun and centre cancellation sequences and checks seats after every step, and one runs random hub uploads (dropped connections, resumes, repeated and re-labelled batches) and checks every sheet is stored once and scored once. There are also tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
+232 tests in 23 files. Three random test files: one fires duplicated, late and reordered events at the system and checks every invariant after each run, one runs random allocation, rerun and centre cancellation sequences and checks seats after every step, and one runs random hub uploads (dropped connections, resumes, repeated and re-labelled batches) and checks every sheet is stored once and scored once. There are also tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
 
 ## Load test
 
