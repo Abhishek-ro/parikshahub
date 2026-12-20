@@ -10,7 +10,7 @@ Written Sat 19 Dec 2026 for the Algohire take-home. Deadline is Sun 20 Dec, 5 pm
 2. For payments, the status query decides and the callback only triggers a check (row 3).
 3. Unreadable sheets block normalisation and publication, not raw scoring (row 11).
 4. Standard deviation is population, not sample (row 9).
-5. SMS goes up to its limit, the rest goes by WhatsApp (row 1).
+5. SMS goes first for everyone and WhatsApp is the fallback, so the 30 minute target is missed on purpose (row 1).
 
 ## 0. What I am working with
 
@@ -49,7 +49,7 @@ Written Sat 19 Dec 2026 for the Algohire take-home. Deadline is Sun 20 Dec, 5 pm
 
 | # | Conflict or gap | What I decided |
 |---|---|---|
-| 1 | SMS vendor takes 100 per second, but 9 lakh messages are wanted in 30 minutes. 100 x 1800 s is 180,000, and 2% drop. SMS can cover 20% at best. | SMS up to its limit, the rest by WhatsApp. No delivery receipt after a set time moves that candidate to the other channel. The result lookup page is always there. IT cell should be told the numbers do not fit. |
+| 1 | SMS vendor takes 100 per second, but 9 lakh messages are wanted in 30 minutes. 100 x 1800 s is 180,000, and 2% drop. SMS can cover 20% at best. | SMS goes first for everyone. If an SMS fails or gets no receipt in time, that candidate gets a WhatsApp. At 100 a second, 9 lakh SMS takes about 2.5 hours, so the 30 minute target is missed on purpose. Meeting it would need about 7 lakh WhatsApp messages, the costly channel with slow receipts. The result lookup page does not depend on the send. IT cell should be told the numbers do not fit. |
 | 2 | Chairman wants results never wrong, but corrections will happen. | Published rows are never edited. A correction is a new revision with a required reason. Wrong results are reduced by checking invariant 6 before staging, not by promising there will be no correction. |
 | 3 | Gateway callback and status query can disagree. | The query decides. A callback only triggers a query. SUCCESS is recorded only when the query says SUCCESS. Callback says success and query says failed: payment goes to DISPUTED, no money state changes, finance resolves it. |
 | 4 | "By district preference, then application time" can be read two ways. | Round based. Round 1 is everyone's first preference in application time order, then round 2, then round 3. It gives the most people their first choice. The other reading (serial by time) is simpler but favours early applicants over preference. Needs confirmation. |

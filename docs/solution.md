@@ -128,10 +128,12 @@ All on my own laptop (Windows, 6 GB RAM, Docker limited to about 3 GB). Small sc
 
 | What | Result |
 |---|---|
-| Scenario runner, Docker stack, 240 applicants, seed 1 | 70 of 70 checks passed in 161 s. 2 requests had to be sent again because Docker Desktop on Windows dropped the connection. |
-| Automated tests | 219 tests in 21 files, all passing on my last run, about 3.5 minutes (run in two halves on my VM because of a time limit there). |
-| Scenario runner, scratch stack on a Linux VM, 60 applicants, seeds 2 and 3 | 115 of 115 checks passed in 76 s. This includes the version 2 event, the rebuild check, the lookup lock, late attendance, the absent sheet, the department push and the notification run. That run had each service and its workers in one process. I also ran the split layout (every worker its own process) on the same VM, but that box is too slow with 14 processes to finish the whole runner in my 3 minute limit, so only scenarios 1 to 4 were checked that way (25 checks, no failure). The checks added after the first Docker run (everything after scenario 9 plus 13, 14, 15) have not been run in the Docker stack. |
+| Scenario runner, Docker stack, 240 applicants, seed 1 | 115 of 115 checks passed in 135 s, on clean volumes, with every service and every worker in its own container (17 containers, all healthy, none restarted). One earlier run of the same code stopped at its first request with ECONNRESET, which Docker Desktop on Windows can do. The runner does not repeat the registration call because that could register someone twice. The two runs after it passed. |
+| Automated tests | 219 tests in 21 files passed in one full run on the laptop, 205 s. The 11 tests in the two new random files (allocation and uploads) passed in a separate run. |
+| Scenario runner, scratch stack on a Linux VM, 60 applicants, seeds 2 and 3 | 115 of 115 checks passed in 76 s. This includes the version 2 event, the rebuild check, the lookup lock, late attendance, the absent sheet, the department push and the notification run. That run had each service and its workers in one process. I also ran the split layout (every worker its own process) on the same VM, but that box is too slow with 14 processes to finish the whole runner in my 3 minute limit, so only scenarios 1 to 4 were checked that way (25 checks, no failure). |
 | Random sequence test | 8 seeds of 150 random steps each, about 75 s. Checks every invariant at the end of each run. |
+| Random allocation test (invariants 2 and 3) | 6 seeds of 41 random steps through the real allocation service: applicants added, full runs, parallel runs, reruns, centre cancellations. 29 to 64 applicants and 14 to 31 seated per seed. After every step: no centre and shift over its seats, nobody with two seats, every accessibility need met, nobody without a special need left unseated while a seat is free. A rerun changes nothing, a cancellation moves only that centre's candidates, and replaying the same steps on a clean database gives an identical allocation. About 33 s. |
+| Random upload test (invariant 4) | 5 seeds of 25 random steps, 30 sheets each: dropped connections, resumes, flipped bits, the same batch twice at the same moment, the same sheets under new batch ids. Every sheet is stored once with its image intact, read once, and scored once even with three scorers at the same time. About 8 s. |
 | Result lookup load test, 9 lakh results in the database, one Node process on the host | 35,884 requests, average 326 per second, peak planned 300 then a spike to 600. Valid lookups: median 19 ms, p95 142 ms, p99 206 ms, max 718 ms. No unexpected failures and no wrong answers (every answer was checked for the exact rank and roll number). k6 did not send 215 of the planned requests (0.6%) during the spike, so I do not claim a full 600 per second. k6 and the database ran on the same laptop. |
 | Seeding 9 lakh result rows | 64 s, 223 MB. |
 | Allocation algorithm alone (memory only, no database) | 50,000 applicants in 0.5 s and 200,000 in 2.7 s on a small VM. 9 lakh not measured. |
@@ -167,13 +169,14 @@ Things I did not measure: allocation at 9 lakh, admit cards for 9 lakh, scan ing
 - The clock offset is set by writing a Redis key (`clock:offset_ms`), as the runner does. There is no HTTP endpoint for it. BullMQ delays and TTLs use real time.
 - Event versions: every event has a version, but consumers do not upcast. A message that does not match the schema is retried and then goes to `dlq.<group>` after 5 deliveries.
 - Tracing: a trace id travels with requests, events and logs. There is no script that prints one trace across containers.
-- Every worker runs as its own container and can be scaled alone, but I have only run that split on a Linux VM, not in Docker Desktop. The extra Node processes cost memory on a small laptop, about 75 MB each idle on my VM.
+- Every worker runs as its own container and can be scaled alone, and the full runner passed against that layout in Docker Desktop. The extra Node processes cost memory on a small laptop, about 75 MB each idle on my VM.
 - The sheet decoder is simulated (a small text format with a checksum), standing in for OMR. The admit card PDF is plain.
 - A refund the gateway refuses (4xx) is marked FAILED and raises `RefundFailed`, but nothing retries it. It needs a person and a new key.
 - Objection gaps: no deadline, no withdrawing, no second reviewer, no message to the candidate.
 - One Postgres, one Redis, one S3 store. No high availability.
 - The stack and the automated tests use the same Redis and Postgres. Do not run both at the same time. Stop the stack first (`npm run stack:down`).
-- Docker Desktop on Windows dropped a couple of connections during runner passes. The runner repeats a request in that case (never when registering a new applicant) and says how many it repeated.
+- Docker Desktop on Windows has dropped connections during runner passes. The runner repeats a request in that case and says how many it repeated, except when registering a new applicant, so one run stopped at its first request. Run it again if that happens.
+- The 30 minute target for 9 lakh notifications is missed on purpose. The SMS vendor takes 100 a second, so all SMS takes about 2.5 hours. Sending the rest by WhatsApp from the start would meet it but costs more, and WhatsApp receipts come late. The result lookup page does not wait for the send.
 
 ### What the tests did not catch
 

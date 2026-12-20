@@ -2,7 +2,10 @@
 
 Backend for a big entrance exam: 9 lakh applicants, 450 centres, 3 shifts. It takes the application and the fee, seats every candidate, makes admit cards, reads scanned answer sheets, scores and normalises the marks, handles objections and refunds, and publishes results at an exact minute.
 
-This is a take-home for Algohire. I built it as five small services that talk through events, not one big app. Everything runs locally in Docker. There is no deployment and no live link.
+This is a take-home for Algohire. I built it as five small services that talk through events, not one big app. Everything runs locally in Docker.
+
+- Live URL: none. The organisers said a live link is not needed.
+- Video: VIDEO_LINK_HERE
 
 Start with `docs/solution.md`. It says what is built, what is not, and what I measured.
 
@@ -23,7 +26,7 @@ npm run scenarios
 
 `stack:up` builds one image and starts Postgres, Redis, an S3 store, the simulators, the five services and eight workers, each in its own container. The first build takes a few minutes. It waits until the APIs are healthy.
 
-`npm run scenarios` then plays a whole exam through the real APIs: 240 applicants, payments with faults, allocation, a centre cancelled, admit cards, scanned sheets (some corrupt), answer keys and a key revision, normalisation, results at a set minute, objections and refunds. It prints a line per check and ends with how many passed. It takes about 11 minutes on my laptop with the default 240 applicants. It needs a clean stack, so run `npm run stack:reset` and `npm run stack:up` again before a second run.
+`npm run scenarios` then plays a whole exam through the real APIs: 240 applicants, payments with faults, allocation, a centre cancelled, admit cards, scanned sheets (some corrupt), answer keys and a key revision, normalisation, results at a set minute, objections and refunds. It prints a line per check and ends with how many passed. It takes a few minutes on my laptop with the default 240 applicants (135 s on my last run). It needs a clean stack, so run `npm run stack:reset` and `npm run stack:up` again before a second run.
 
 Options: `npm run scenarios -- --seed 2 --applicants 100`. The runner registers the department webhooks at `http://sims:4002`, which is how the containers see the simulator. If you run the services outside Docker, set `DEPARTMENT_WEBHOOK_BASE=http://localhost:4002` first.
 
@@ -61,7 +64,7 @@ docker compose start scoring-score
 
 What a stopped worker leaves behind is taken back by the sweepers and by Redis reclaiming idle messages, see `docs/operations.md` ("When something breaks"). Two copies of `registration-worker` both run the payment sweeper, so the gateway can be asked about the same payment twice. The answer is applied once, it is only a wasted call. The APIs have ports, so scale them behind a proxy, not with `--scale` as is.
 
-I have run the split on a Linux VM as separate processes (scenarios 1 to 4 passed). I have not run it in Docker Desktop on Windows yet.
+This split layout is what `npm run stack:up` starts, and the full runner passed against it in Docker Desktop on Windows (115 of 115 checks).
 
 ## Web pages
 
@@ -111,7 +114,7 @@ npm run infra:up
 npm test
 ```
 
-About 219 tests in 21 files, including a random test that fires duplicated, late and reordered events at the system and checks every invariant after each run, and tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
+About 230 tests in 23 files. Three random test files: one fires duplicated, late and reordered events at the system and checks every invariant after each run, one runs random allocation, rerun and centre cancellation sequences and checks seats after every step, and one runs random hub uploads (dropped connections, resumes, repeated and re-labelled batches) and checks every sheet is stored once and scored once. There are also tests that kill a worker halfway and check nothing is lost. `npm run typecheck` checks the types.
 
 ## Load test
 
