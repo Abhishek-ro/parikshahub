@@ -5,7 +5,7 @@ Backend for a big entrance exam: 9 lakh applicants, 450 centres, 3 shifts. It ta
 This is a take-home for Algohire. I built it as five small services that talk through events, not one big app. Everything runs locally in Docker.
 
 - Live URL: none. The organisers said a live link is not needed.
-- Video: https://www.loom.com/share/0065188d336b414bb9457c4769beea6c
+- Video: https://www.loom.com/share/bd5cdf5bab144f9595ad3504b97ba8ff
 
 Start with `docs/solution.md`. It says what is built, what is not, and what I measured.
 
