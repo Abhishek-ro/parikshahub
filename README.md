@@ -64,7 +64,7 @@ docker compose start scoring-score
 
 What a stopped worker leaves behind is taken back by the sweepers and by Redis reclaiming idle messages, see `docs/operations.md` ("When something breaks"). Two copies of `registration-worker` both run the payment sweeper, so the gateway can be asked about the same payment twice. The answer is applied once, it is only a wasted call. The APIs have ports, so scale them behind a proxy, not with `--scale` as is.
 
-This split layout is what `npm run stack:up` starts, and the full runner passed against it in Docker Desktop on Windows (115 of 115 checks).
+This split layout is what `npm run stack:up` starts, and the full runner passed against it in Docker Desktop on Windows (139 of 139 checks).
 
 ## Web pages
 

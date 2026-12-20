@@ -7,6 +7,14 @@
     ['admin.html', 'Admin'],
     ['results.html', 'Results'],
   ];
+  const SUBTITLES = {
+    'index.html': ['ParikshaHub', 'An exam platform: registration, seats, admit cards, scanned sheets, marks and results. One page per role.'],
+    'candidate.html': ['Candidate', 'Register, pay the fee, see your seat and admit card, raise an objection.'],
+    'hub.html': ['Hub', 'Open a batch, upload scanned answer sheets and attendance.'],
+    'reviewer.html': ['Reviewer', 'Unreadable sheets and rulings on objections.'],
+    'admin.html': ['Admin', 'Centres, allocation, admit cards, answer keys, normalisation, results and audits.'],
+    'results.html': ['Results', 'Public lookup, merit list and result revisions.'],
+  };
   const autoFields = [];
   let currentGrid = null;
   let tokenKey = 'ph_token';
@@ -194,7 +202,15 @@
     const grid = currentGrid || heading('');
     const box = el('pre', { class: 'out' });
     const form = el('form', { class: 'card' });
-    form.appendChild(el('h3', { text: def.title }));
+    const heading3 = el('h3', {});
+    const numbered = /^(\d+)\.\s+(.*)$/.exec(def.title || '');
+    if (numbered) {
+      heading3.appendChild(el('span', { class: 'num', text: numbered[1] }));
+      heading3.appendChild(document.createTextNode(numbered[2]));
+    } else {
+      heading3.textContent = def.title || '';
+    }
+    form.appendChild(heading3);
     if (def.note) form.appendChild(el('p', { class: 'note', text: def.note }));
     const inputs = {};
     (def.fields || []).forEach(function (f) {
@@ -271,6 +287,10 @@
     const app = document.getElementById('app');
     document.body.insertBefore(bar, app);
     document.body.insertBefore(nav, bar);
+    const words = SUBTITLES[here];
+    if (words && app) {
+      app.insertBefore(el('div', { class: 'hero' }, [el('h1', { text: words[0] }), el('p', { text: words[1] })]), app.firstChild);
+    }
     renderWho();
   }
 
