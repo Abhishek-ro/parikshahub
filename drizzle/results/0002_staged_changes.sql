@@ -1,0 +1,1 @@
+ALTER TABLE "staged_scores" ADD COLUMN "changes" jsonb DEFAULT '[]'::jsonb NOT NULL;

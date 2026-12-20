@@ -656,6 +656,14 @@ paths:
         roll number, every lookup for it gets 429 `too_many_tries` with a `Retry-After` header until
         the window (`LOOKUP_MISS_WINDOW_SECONDS`, 900) is over, even with the right date.
         Only `not_found` answers count, so refreshing before publication costs nothing.
+
+        The 200 answer carries `rollNo`, `shift`, `rawMarks`, `normalisedMarks`, `rank`, `outOf`,
+        `revision` and `publishedAt`, and also tells the candidate why the marks are what they are:
+        `reason` (the reason given when that revision was staged), `previous` (the revision before
+        it with its marks and rank, or null for the first one) and `changes` (every question whose
+        marks moved because of an answer key revision, with the key versions and the marks before
+        and after, empty when nothing moved). All of it comes from the revision that is live at that
+        minute, so none of it shows before the publish time.
       security: []
       parameters:
         - name: rollNo

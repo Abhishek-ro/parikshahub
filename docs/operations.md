@@ -9,7 +9,7 @@ You need Docker Desktop. Node 22 is only needed to run the scenario runner, the 
 ```
 npm install
 npm run stack:up          # builds the image, starts everything, waits until healthy
-npm run scenarios         # runs the scenario runner against it (about 11 minutes)
+npm run scenarios         # runs the scenario runner against it (a few minutes)
 npm run stack:down        # stop, keep the data
 npm run stack:reset       # stop and wipe all volumes
 ```
@@ -162,6 +162,9 @@ This is the plan I would follow. It is not tested at 9 lakh, only the pieces are
 **What scales and how.**
 - The lookup is one primary key read behind a clock check. Run more `results` containers behind a load balancer, then a read replica. Nothing in it is per instance except the wrong guess counter, which lives in Redis.
 - Admit cards: add `allocation-cards` containers. Work is chunks of 500 on a queue, an urgent re-issue has its own queue and is not stuck behind the bulk run.
+  - Measured: in the scenario runner one card worker made 240 cards in about 46 to 49 s on two runs, so about 5 cards a second (4 to 5, because the runner only polls and kills that worker once during the batch, and the time it was down is taken off). That ran on a laptop with the whole stack, the runner and its downloads on the same machine.
+  - This is the slowest part I measured. At that speed 9 lakh cards take about 50 to 60 hours on one worker. That figure is plain division, an estimate and not a test at 9 lakh.
+  - To finish in about 6 hours you need roughly 8 to 10 workers if the speed adds up in a line. I did not measure more than one worker. Postgres or the object store may become the limit before that, so run a trial with a few thousand cards and several workers before admit card day.
 - Sheet reading and scoring: add `scoring-scan` and `scoring-score` containers. They share work with `FOR UPDATE SKIP LOCKED` and the job rows in Postgres.
 - Notifications: add `notifications-worker` containers. The vendor rate limit is the real ceiling, see below.
 

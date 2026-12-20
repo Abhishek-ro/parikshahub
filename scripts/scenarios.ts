@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Decimal } from 'decimal.js';
 import { signToken } from '../src/common/auth.js';
@@ -28,6 +29,7 @@ const SEED = Number(args.get('seed') ?? 1);
 const COUNT = Number(args.get('applicants') ?? 240);
 const QUESTIONS = Number(args.get('questions') ?? 20);
 const ALLOW_DIRTY = args.has('allow-dirty');
+const CHAOS = !args.has('no-chaos');
 const SECRET = process.env.JWT_SECRET ?? 'dev-only-not-a-real-secret';
 const URLS = {
   reg: process.env.REGISTRATION_URL ?? 'http://localhost:3001',
@@ -203,6 +205,84 @@ const DEFAULT_FAULTS = {
   holdRefundMs: 0,
   refundMode: 'instant',
 };
+
+const chaosLog: string[] = [];
+
+function docker(dockerArgs: string[], timeoutMs = 90000): Promise<{ ok: boolean; out: string }> {
+  return new Promise((resolve) => {
+    execFile('docker', dockerArgs, { timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+      resolve({ ok: !err, out: `${stdout ?? ''}${stderr ?? ''}`.trim() });
+    });
+  });
+}
+
+async function dockerHas(services: string[]): Promise<boolean> {
+  if (!CHAOS) {
+    return false;
+  }
+  for (const service of services) {
+    const ps = await docker(['compose', 'ps', '-q', service], 20000);
+    if (!ps.ok || ps.out.length === 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function chaosNote(line: string): void {
+  chaosLog.push(line);
+  say(line);
+}
+
+async function killWhile(what: string, service: string, busy: () => Promise<boolean>, downMs = 3000): Promise<number | null> {
+  if (!(await dockerHas([service]))) {
+    chaosNote(`live kill of ${what}: SKIPPED (the docker CLI or this compose project is not reachable from here, or --no-chaos was given)`);
+    return null;
+  }
+  const until = Date.now() + 30000;
+  let working = false;
+  while (Date.now() < until) {
+    if (await busy()) {
+      working = true;
+      break;
+    }
+    await sleep(100);
+  }
+  if (!working) {
+    chaosNote(`live kill of ${what}: NOT DONE, the work finished before the kill could land`);
+    return null;
+  }
+  const killedAt = Date.now();
+  const killed = await docker(['compose', 'kill', service], 30000);
+  check(`${what} was killed with SIGKILL while it still had work`, killed.ok, killed.ok ? '' : killed.out.slice(0, 160));
+  await sleep(downMs);
+  const started = await docker(['compose', 'start', service], 60000);
+  check(`${what} was started again`, started.ok, started.ok ? '' : started.out.slice(0, 160));
+  const downFor = Date.now() - killedAt;
+  chaosNote(`live kill of ${what}: DONE, it was down for about ${Math.round(downFor / 100) / 10} s`);
+  return downFor;
+}
+
+async function killAround(what: string, service: string, during: () => Promise<void>, minDownMs = 4000): Promise<boolean> {
+  if (!(await dockerHas([service]))) {
+    chaosNote(`live kill of ${what}: SKIPPED (the docker CLI or this compose project is not reachable from here, or --no-chaos was given)`);
+    await during();
+    return false;
+  }
+  const killed = await docker(['compose', 'kill', service], 30000);
+  check(`${what} was killed with SIGKILL`, killed.ok, killed.ok ? '' : killed.out.slice(0, 160));
+  await docker(['compose', 'stop', service], 60000);
+  const downAt = Date.now();
+  await during();
+  const wait = minDownMs - (Date.now() - downAt);
+  if (wait > 0) {
+    await sleep(wait);
+  }
+  const started = await docker(['compose', 'start', service], 60000);
+  check(`${what} was started again`, started.ok, started.ok ? '' : started.out.slice(0, 160));
+  chaosNote(`live kill of ${what}: DONE, it was held down for ${Math.round((Date.now() - downAt) / 100) / 10} s while the work arrived`);
+  return true;
+}
 
 async function setFaults(faults: Record<string, unknown>): Promise<void> {
   await gw('POST', '/control/faults', { ...DEFAULT_FAULTS, ...faults });
@@ -420,9 +500,14 @@ async function allocate(): Promise<void> {
 async function admitCards(): Promise<void> {
   phase('Scenarios 4, 5 and 6: bulk admit cards, an urgent reissue, and downloads while generating');
   const seated = applicants.filter((a) => a.seat?.status === 'ALLOCATED');
+  const genStart = Date.now();
   const gen = await alloc('POST', '/admin/admit-cards/generate', adminToken);
   check('bulk generation accepted', gen.status === 202, `${gen.json?.created} cards in ${gen.json?.chunks} chunks`);
   const batchId = gen.json?.batchId as string;
+  const cardOutage = await killWhile('the admit card worker in the middle of the bulk run', 'allocation-cards', async () => {
+    const p = (await alloc('GET', `/admin/admit-cards/batches/${batchId}`, adminToken)).json;
+    return (p?.READY ?? 0) > 0 && (p?.PENDING ?? 0) > 0;
+  });
 
   const sample = shuffle(seated).slice(0, Math.min(30, seated.length));
   const downloads = await pmap(sample, 10, async (a) => (await alloc('GET', `/applicants/${a.id}/admit-card/download`, a.token)).status);
@@ -453,6 +538,11 @@ async function admitCards(): Promise<void> {
     const progress = (await alloc('GET', `/admin/admit-cards/batches/${batchId}`, adminToken)).json;
     return progress?.PENDING === 0;
   }, 180000, 800);
+  const bulkSeconds = (Date.now() - genStart - (cardOutage ?? 0)) / 1000;
+  const made = Number(gen.json?.created ?? 0);
+  chaosNote(
+    `admit card speed: ${made} cards in ${bulkSeconds.toFixed(1)} s, about ${(made / bulkSeconds).toFixed(1)} cards a second with one card worker${cardOutage ? ' (the time it was down is not counted)' : ''}. Measured by polling, so give or take 1 s`,
+  );
   await waitFor('urgent reissues finish', async () => {
     const states = await pmap(urgent, 2, async (a) => (await alloc('GET', `/applicants/${a.id}/admit-card`, a.token)).json);
     return states.every((s) => s?.status === 'READY' && s.version >= 2);
@@ -472,10 +562,70 @@ async function admitCards(): Promise<void> {
   check('roll numbers are unique', new Set(withRoll.map((a) => a.roll)).size === withRoll.length);
   check('every card shows the seat the candidate was allocated', withRoll.every((a) => a.centreId === a.seat.centreId && a.shift === a.seat.shift));
   check('the reissued cards are version 2 or later', cards.filter((c, i) => urgent.includes(seated[i] as Applicant)).every((c) => c?.version >= 2));
+  await accessAndQrChecks(withRoll);
   await auditOk('admit cards', alloc('GET', '/admin/audit/admit-cards', adminToken));
 }
 
+async function accessAndQrChecks(seated: Applicant[]): Promise<void> {
+  say('candidates cannot reach each other, and an old QR stops working after a reissue');
+  const ready = seated.filter((x) => x.roll);
+  const a = ready[0];
+  const b = ready[1];
+  if (!a || !b) {
+    check('two seated candidates are available for the access checks', false, `${ready.length} found`);
+    return;
+  }
+  const before = (await alloc('GET', `/applicants/${b.id}/admit-card`, b.token)).json;
+  const own = await alloc('GET', `/applicants/${a.id}/admit-card`, a.token);
+  check('a candidate can read their own admit card', own.status === 200 && own.json?.status === 'READY');
+
+  const tries: [string, () => Promise<Call>][] = [
+    ['seat', () => alloc('GET', `/applicants/${b.id}/seat`, a.token)],
+    ['admit card', () => alloc('GET', `/applicants/${b.id}/admit-card`, a.token)],
+    ['admit card file', () => alloc('GET', `/applicants/${b.id}/admit-card/download`, a.token)],
+    ['admit card reissue', () => alloc('POST', `/applicants/${b.id}/admit-card/reissue`, a.token, { reason: 'PHOTO_UPDATE' })],
+    ['application', () => reg('GET', `/applicants/${b.id}`, a.token)],
+    ['fee payment', () => reg('GET', `/applicants/${b.id}/fee-payment`, a.token)],
+    ['refunds', () => reg('GET', `/applicants/${b.id}/refunds`, a.token)],
+  ];
+  const answers = await pmap(tries, 4, async ([, run]) => run());
+  const leaked = answers.some((r) => JSON.stringify(r.json ?? '').includes(before.rollNo) || JSON.stringify(r.json ?? '').includes(before.verifyToken));
+  check(
+    'candidate A is refused (403) on every route that holds candidate B data',
+    answers.every((r) => r.status === 403),
+    tries.map(([label], i) => `${label} ${answers[i]?.status}`).join(', '),
+  );
+  check('nothing about candidate B is in any of those answers', !leaked);
+  const after = (await alloc('GET', `/applicants/${b.id}/admit-card`, b.token)).json;
+  check('the refused reissue changed nothing for candidate B', after?.version === before.version && after?.verifyToken === before.verifyToken);
+  const anon = await alloc('GET', `/applicants/${b.id}/admit-card`);
+  check('a request with no token is refused (401)', anon.status === 401, `status ${anon.status}`);
+  const asAdmin = await alloc('GET', '/admin/audit/admit-cards', a.token);
+  const asAdminReg = await reg('GET', '/admin/refunds', a.token);
+  check('a candidate token cannot reach admin routes', asAdmin.status === 403 && asAdminReg.status === 403, `${asAdmin.status} and ${asAdminReg.status}`);
+
+  const oldToken = before.verifyToken as string;
+  const live = await alloc('GET', `/verify/${oldToken}`);
+  check('the QR on the current card verifies', live.json?.valid === true && live.json?.shift === before.shift, `valid ${live.json?.valid}`);
+  const reissue = await alloc('POST', `/applicants/${b.id}/admit-card/reissue`, b.token, { reason: 'PHOTO_UPDATE' });
+  check('candidate B can reissue their own card', reissue.status === 202 && reissue.json?.newVersions === 1, `status ${reissue.status}`);
+  let fresh: J = null;
+  await waitFor('the reissued card for the QR check is ready', async () => {
+    fresh = (await alloc('GET', `/applicants/${b.id}/admit-card`, b.token)).json;
+    return fresh?.status === 'READY' && fresh.version > before.version;
+  }, 60000, 500);
+  const old = await alloc('GET', `/verify/${oldToken}`);
+  check('after the reissue the old QR no longer verifies', old.status === 200 && old.json?.valid === false, `valid ${old.json?.valid}`);
+  const current = await alloc('GET', `/verify/${fresh?.verifyToken}`);
+  check('after the reissue the new QR verifies', current.json?.valid === true);
+  const bent = `${fresh?.verifyToken ?? ''}`.slice(0, -1) + (String(fresh?.verifyToken ?? '').endsWith('0') ? '1' : '0');
+  const tampered = await alloc('GET', `/verify/${bent}`);
+  const junk = await alloc('GET', '/verify/not-a-real-token');
+  check('a changed or made up QR token never verifies', tampered.json?.valid === false && junk.json?.valid === false);
+}
+
 const keys: Record<number, ({ answer: string; dropped: boolean })[]> = {};
+const firstKeys: Record<number, ({ answer: string; dropped: boolean })[]> = {};
 
 function makeKeys(): void {
   for (const shift of SHIFTS) {
@@ -668,6 +818,9 @@ async function marking(): Promise<void> {
     say(`scoring audit at the time: ${JSON.stringify((await score('GET', '/admin/audit/scoring', adminToken)).json)}`);
   }
 
+  for (const shift of SHIFTS) {
+    firstKeys[shift] = (keys[shift] as { answer: string; dropped: boolean }[]).map((k) => ({ ...k }));
+  }
   const changes: J[] = [];
   const touch = (shift: number, question: number, dropped: boolean) => {
     const current = (keys[shift] as { answer: string; dropped: boolean }[])[question - 1] as { answer: string; dropped: boolean };
@@ -683,7 +836,10 @@ async function marking(): Promise<void> {
   touch(2, 3, false);
   touch(2, 7, false);
   touch(3, 10, true);
-  const revision = await score('POST', '/admin/keys/revisions', adminToken, { reason: 'two answers corrected and one question dropped', changes });
+  let revision: Call = { status: 0, json: null };
+  await killAround('the score worker just before the revised key arrives', 'scoring-score', async () => {
+    revision = await score('POST', '/admin/keys/revisions', adminToken, { reason: 'two answers corrected and one question dropped', changes });
+  });
   check('revised key accepted', revision.status === 201, `shifts changed: 2 and 3, version ${revision.json?.version}`);
   await waitFor('the revision finishes and normalisation is current', async () => {
     const audit = (await score('GET', '/admin/audit/scoring', adminToken)).json;
@@ -730,6 +886,41 @@ async function publish(): Promise<void> {
   check('normalised marks match an independent calculation', wrongNorm === 0, `${wrongNorm} differ`);
   check('ranks match an independent ranking, ties included', wrongRank === 0, `${wrongRank} differ`);
   check('every answer says how many candidates were ranked', served.every(({ res }) => res.json?.outOf === expected.length));
+  const toQuarters = (marks: string): number => Math.round(Number(marks) * 4);
+  const wrongWhy = served.filter(({ e, res }) => {
+    const list = (res.json?.changes ?? []) as J[];
+    const first = applyKey(e.a.answers as (string | null)[], firstKeys[e.a.shift as number] as { answer: string; dropped: boolean }[]).quarters;
+    const moved = list.reduce((sum, c) => sum + toQuarters(c.after) - toQuarters(c.before), 0);
+    return first + moved !== e.quarters;
+  }).length;
+  check('the questions that moved explain the whole difference between the first key and the final marks', wrongWhy === 0, `${wrongWhy} candidates do not add up`);
+  const changedNow = served.filter(({ res }) => (res.json?.changes ?? []).length > 0);
+  check('some candidates were told which questions moved, and none in a shift the revised key did not touch', changedNow.length > 0 && changedNow.every(({ e }) => e.a.shift === 2 || e.a.shift === 3), `${changedNow.length} candidates have changes`);
+  check('the first publication says so and has nothing before it', served.every(({ res }) => res.json?.reason === 'first publication' && res.json?.previous === null));
+
+  const scoringServices = ['scoring', 'scoring-worker', 'scoring-scan', 'scoring-score'];
+  if (await dockerHas(scoringServices)) {
+    const stopped = await docker(['compose', 'stop', ...scoringServices], 90000);
+    check('all four scoring services were stopped', stopped.ok, stopped.ok ? '' : stopped.out.slice(0, 160));
+    const during = await pmap(shuffle(served).slice(0, Math.min(40, served.length)), 10, async ({ e, res }) => ({ then: res.json, now: await lookup(e) }));
+    check(
+      'with every scoring service stopped, result lookups still answer exactly as before',
+      during.every((d) => d.now.status === 200 && JSON.stringify(d.now.json) === JSON.stringify(d.then)),
+      `${during.length} lookups`,
+    );
+    const back = await docker(['compose', 'start', ...scoringServices], 90000);
+    check('the scoring services were started again', back.ok, back.ok ? '' : back.out.slice(0, 160));
+    await waitFor('the scoring service answers again', async () => {
+      try {
+        return (await fetch(`${URLS.score}/health`)).status === 200;
+      } catch {
+        return false;
+      }
+    }, 90000, 1000);
+    chaosNote('live stop of all scoring services while results are being looked up: DONE');
+  } else {
+    chaosNote('live stop of all scoring services while results are being looked up: SKIPPED (the docker CLI or this compose project is not reachable from here, or --no-chaos was given)');
+  }
   const wrongDob = await Promise.all(sample.map((e) => lookup(e, '1980-01-01')));
   check('a wrong date of birth never returns a result', wrongDob.every((r) => r.status === 404));
   const noSheet = applicants.filter((a) => a.roll && !included.has(a.id));
@@ -751,6 +942,15 @@ async function objectionsAndRefunds(): Promise<void> {
     }
   });
   check('every objection was recorded', raised.length === pool.length, `${raised.length} raised`);
+  const other = raised[1];
+  if (other) {
+    const mineOnly = await score('GET', '/objections/mine', (raised[0] as (typeof raised)[number]).e.a.token);
+    check(
+      'a candidate sees only their own objections',
+      mineOnly.status === 200 && Array.isArray(mineOnly.json) && mineOnly.json.length === 1 && mineOnly.json[0]?.id === (raised[0] as (typeof raised)[number]).id,
+      `${mineOnly.json?.length} listed`,
+    );
+  }
   const first = raised[0] as (typeof raised)[number];
   const twice = await score('POST', '/objections', first.e.a.token, { questionNo: first.questionNo, reason: 'my answer matches the printed solution' });
   check('raising the same objection again returns the existing one', twice.status === 200 && twice.json?.id === first.id, `status ${twice.status}`);
@@ -784,6 +984,12 @@ async function objectionsAndRefunds(): Promise<void> {
   }, 150000, 1500);
   const paid = (await score('GET', '/admin/objections?status=PAID&limit=1000', reviewerToken)).json as J[];
   check('all fees arrived exactly once and every objection is waiting for a ruling', paid.length === raised.length);
+  if (raised.length >= 2) {
+    const [x, y] = raised as [(typeof raised)[number], (typeof raised)[number]];
+    const mine = await reg('GET', `/objections/${x.id}/fee-payment`, x.e.a.token);
+    const theirs = await reg('GET', `/objections/${x.id}/fee-payment`, y.e.a.token);
+    check('only the candidate who raised an objection can read its fee payment', mine.status === 200 && theirs.status === 404 && !JSON.stringify(theirs.json ?? '').includes(String(x.paymentId)), `own ${mine.status}, other ${theirs.status}`);
+  }
 
   await setFaults({ holdRefundMs: 4500 });
   const decisions = shuffle(raised).map((o, i) => ({ o, uphold: i % 2 === 0 }));
@@ -940,6 +1146,22 @@ async function departmentChecks(): Promise<void> {
     const rows = await deliveries(2);
     return statusOf(rows, 'dept-a', 2) === 'DELIVERED' && statusOf(rows, 'dept-b', 2) === 'DELIVERED';
   }, 60000, 500);
+  const again = shuffle(published).slice(0, Math.min(10, published.length));
+  const second = await pmap(again, 5, async (e) => ({ e, res: await results('GET', `/results/lookup?rollNo=${e.a.roll}&dob=${e.a.dob}`) }));
+  check(
+    'after the corrected revision a candidate sees the reason and the marks it replaced',
+    second.every(
+      ({ e, res }) =>
+        res.status === 200 &&
+        res.json?.revision === 2 &&
+        res.json?.reason === 'corrected revision after the key challenge' &&
+        res.json?.previous?.revision === 1 &&
+        res.json?.previous?.rawMarks === marksOf(e.quarters) &&
+        res.json?.previous?.normalisedMarks === e.norm &&
+        res.json?.previous?.rank === e.rank,
+    ),
+    `${second.filter(({ res }) => res.json?.revision === 2).length} of ${second.length} on revision 2`,
+  );
   const all = await deliveries();
   check('the old revision is dropped for the department that was down', statusOf(all, 'dept-c', 1) === 'SUPERSEDED', `revision 1 is ${statusOf(all, 'dept-c', 1)}`);
   check('the corrected revision waits for that department', ['PENDING', 'SENDING'].includes(statusOf(all, 'dept-c', 2) ?? ''), `revision 2 is ${statusOf(all, 'dept-c', 2)}`);
@@ -1065,6 +1287,12 @@ async function main(): Promise<void> {
   await setClockOffset(redis, 0);
   await redis.quit();
   const failed = checks.filter((c) => !c.ok);
+  if (chaosLog.length > 0) {
+    console.log('\nLive kills and speed:');
+    for (const line of chaosLog) {
+      console.log(`  ${line}`);
+    }
+  }
   if (repeatedAfterDrop > 0) {
     console.log(`\n${repeatedAfterDrop} requests were sent again after the connection was dropped on the way (the runner does this for everything except registering a new applicant)`);
   }

@@ -23,6 +23,17 @@ const candidateScoredSchema = z.object({
   rawQuarters: z.number().int(),
   wrongAnswers: z.number().int().min(0),
   normalisedMarks: z.string().regex(/^-?\d+(\.\d+)?$/),
+  changes: z
+    .array(
+      z.object({
+        questionNo: z.number().int(),
+        fromVersion: z.number().int(),
+        toVersion: z.number().int(),
+        beforeQuarters: z.number().int(),
+        afterQuarters: z.number().int(),
+      }),
+    )
+    .default([]),
 });
 
 const normalisationCompletedSchema = z.object({
@@ -84,6 +95,9 @@ export interface LookupResult {
   outOf: number;
   revision: number;
   publishedAt: string;
+  reason: string;
+  previous: { revision: number; publishedAt: string; rawMarks: string; normalisedMarks: string; rank: number } | null;
+  changes: { questionNo: number; fromKeyVersion: number; toKeyVersion: number; before: string; after: string }[];
 }
 
 export interface ResultsAudit {
@@ -108,9 +122,9 @@ export class ResultsService {
         const p = candidateScoredSchema.parse(event.payload);
         return processOnce(pool, CONSUMER, event, async (client) => {
           await client.query(
-            `INSERT INTO staged_scores (norm_version, roll_no, applicant_id, shift, key_version, raw_quarters, wrong, normalised)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING`,
-            [p.normalisationVersion, p.rollNo, p.applicantId, p.shift, p.keyVersion, p.rawQuarters, p.wrongAnswers, p.normalisedMarks],
+            `INSERT INTO staged_scores (norm_version, roll_no, applicant_id, shift, key_version, raw_quarters, wrong, normalised, changes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb) ON CONFLICT DO NOTHING`,
+            [p.normalisationVersion, p.rollNo, p.applicantId, p.shift, p.keyVersion, p.rawQuarters, p.wrongAnswers, p.normalisedMarks, JSON.stringify(p.changes)],
           );
         });
       }
@@ -397,16 +411,32 @@ export class ResultsService {
       revision: number;
       publish_at: Date;
       candidates: number;
+      reason: string;
       shift: number;
       raw_quarters: number;
       normalised: string;
       merit_rank: number;
+      changes: { questionNo: number; fromVersion: number; toVersion: number; beforeQuarters: number; afterQuarters: number }[] | null;
+      prev_revision: number | null;
+      prev_publish_at: Date | null;
+      prev_raw_quarters: number | null;
+      prev_normalised: string | null;
+      prev_rank: number | null;
     }>(
-      `SELECT v.revision, v.publish_at, v.candidates, r.shift, r.raw_quarters, r.normalised::text AS normalised, r.merit_rank
-       FROM (SELECT revision, publish_at, candidates FROM result_revisions
+      `SELECT v.revision, v.publish_at, v.candidates, v.reason, r.shift, r.raw_quarters, r.normalised::text AS normalised, r.merit_rank,
+              ss.changes,
+              p.revision AS prev_revision, p.publish_at AS prev_publish_at, p.raw_quarters AS prev_raw_quarters,
+              p.normalised::text AS prev_normalised, p.merit_rank AS prev_rank
+       FROM (SELECT revision, publish_at, candidates, reason, norm_version FROM result_revisions
              WHERE publish_at <= $1 ORDER BY revision DESC LIMIT 1) v
        JOIN results r ON r.revision = v.revision AND r.roll_no = $2
-       JOIN applicants a ON a.applicant_id = r.applicant_id AND a.date_of_birth = $3`,
+       JOIN applicants a ON a.applicant_id = r.applicant_id AND a.date_of_birth = $3
+       LEFT JOIN staged_scores ss ON ss.norm_version = v.norm_version AND ss.roll_no = r.roll_no
+       LEFT JOIN LATERAL (
+         SELECT pv.revision, pv.publish_at, pr.raw_quarters, pr.normalised, pr.merit_rank
+         FROM result_revisions pv JOIN results pr ON pr.revision = pv.revision AND pr.roll_no = r.roll_no
+         WHERE pv.revision < v.revision ORDER BY pv.revision DESC LIMIT 1
+       ) p ON true`,
       [now, rollNo, dob],
     );
     const row = res.rows[0];
@@ -420,6 +450,24 @@ export class ResultsService {
         outOf: row.candidates,
         revision: row.revision,
         publishedAt: row.publish_at.toISOString(),
+        reason: row.reason,
+        previous:
+          row.prev_revision === null
+            ? null
+            : {
+                revision: row.prev_revision,
+                publishedAt: (row.prev_publish_at as Date).toISOString(),
+                rawMarks: quartersToMarks(row.prev_raw_quarters as number),
+                normalisedMarks: row.prev_normalised as string,
+                rank: row.prev_rank as number,
+              },
+        changes: (row.changes ?? []).map((c) => ({
+          questionNo: c.questionNo,
+          fromKeyVersion: c.fromVersion,
+          toKeyVersion: c.toVersion,
+          before: quartersToMarks(c.beforeQuarters),
+          after: quartersToMarks(c.afterQuarters),
+        })),
       };
     }
     const current = await this.currentRevision(pool, now);

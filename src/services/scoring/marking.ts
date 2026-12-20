@@ -632,7 +632,16 @@ export class MarkService {
                 'rawMarks', to_char(ns.raw_quarters / 4.0, 'FM9990.00'),
                 'rawQuarters', ns.raw_quarters,
                 'wrongAnswers', sc.wrong,
-                'normalisedMarks', ns.normalised::text)
+                'normalisedMarks', ns.normalised::text,
+                'changes', COALESCE((
+                  SELECT jsonb_agg(jsonb_build_object(
+                           'questionNo', ch.question_no,
+                           'fromVersion', ch.from_version,
+                           'toVersion', ch.to_version,
+                           'beforeQuarters', ch.before_quarters,
+                           'afterQuarters', ch.after_quarters) ORDER BY ch.to_version, ch.question_no)
+                  FROM score_changes ch
+                  WHERE ch.sheet_id = ns.sheet_id AND ch.to_version <= ns.key_version), '[]'::jsonb))
        FROM normalised_scores ns
        JOIN scores sc ON sc.sheet_id = ns.sheet_id AND sc.key_version = ns.key_version
        LEFT JOIN candidates c ON c.roll_no = ns.roll_no

@@ -441,6 +441,28 @@ describe('scenario 10: normalisation', () => {
     ]);
   });
 
+  it('puts the questions that moved on each candidate scored event', async () => {
+    await seed(1, 1, ALL_RIGHT);
+    await seed(2, 1, ALL_WRONG);
+    await initialKey([1]);
+    for (let i = 0; i < 4; i += 1) {
+      await h.marks.scoreAll();
+      await h.marks.advanceRuns();
+    }
+    const revised = await revise([{ shift: 1, question: 1, answer: 'B' }]);
+    expect([200, 201]).toContain(revised.status);
+    for (let i = 0; i < 6; i += 1) {
+      await h.marks.scoreAll();
+      await h.marks.advanceRuns();
+    }
+    const events = await h.events('CandidateScored');
+    const changesOf = (norm: number, n: number) =>
+      events.find((e) => e.payload.normalisationVersion === norm && e.payload.rollNo === rollOf(n))?.payload.changes;
+    expect(changesOf(1, 1)).toEqual([]);
+    expect(changesOf(2, 1)).toEqual([{ questionNo: 1, fromVersion: 1, toVersion: 2, beforeQuarters: 4, afterQuarters: -1 }]);
+    expect(changesOf(2, 2)).toEqual([{ questionNo: 1, fromVersion: 1, toVersion: 2, beforeQuarters: -1, afterQuarters: 4 }]);
+  });
+
   it('reuses the same version when nothing changed and makes one version when asked at the same time', async () => {
     for (let i = 0; i < 30; i += 1) {
       await seed(i + 1, (i % 3) + 1, i % 2 ? ALL_RIGHT : ALL_WRONG);

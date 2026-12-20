@@ -269,6 +269,48 @@ describe('scenario 12 and 14: a correction is a new revision', () => {
     ]);
   });
 
+  it('tells the candidate why the marks changed: the reason, the earlier marks and the questions that moved', async () => {
+    await h.loadNormalisation(SIX, 1);
+    const t1 = inSeconds(60);
+    await stage(t1, 'first publication');
+    h.clock.set(new Date(t1));
+    expect((await lookup(SIX[5] as Cand)).json).toMatchObject({ revision: 1, reason: 'first publication', previous: null, changes: [] });
+
+    const corrected = SIX.map((c) => (c.n === 6 ? { ...c, quarters: 60, wrong: 1, normalised: '13.00' } : c));
+    const moved = [
+      { questionNo: 7, fromVersion: 1, toVersion: 2, beforeQuarters: -1, afterQuarters: 4 },
+      { questionNo: 9, fromVersion: 1, toVersion: 2, beforeQuarters: 0, afterQuarters: 4 },
+    ];
+    for (const c of corrected) {
+      await h.applicantEvent(c);
+      await h.scoredEvent(c, 2, 2, c.n === 6 ? moved : []);
+    }
+    await h.normalisationEvent(2, corrected.length);
+    const t2 = inSeconds(300);
+    await stage(t2, 'answer key revised, questions 7 and 9 corrected');
+
+    h.clock.set(new Date(new Date(t2).getTime() - 1));
+    expect((await lookup(SIX[5] as Cand)).json).toMatchObject({ revision: 1, previous: null, changes: [] });
+
+    h.clock.set(new Date(t2));
+    const second = (await lookup(SIX[5] as Cand)).json;
+    expect(second).toMatchObject({
+      revision: 2,
+      reason: 'answer key revised, questions 7 and 9 corrected',
+      previous: { revision: 1, publishedAt: t1, rawMarks: '-1.50', normalisedMarks: '-1.50', rank: 6 },
+    });
+    expect(second.changes).toEqual([
+      { questionNo: 7, fromKeyVersion: 1, toKeyVersion: 2, before: '-0.25', after: '1.00' },
+      { questionNo: 9, fromKeyVersion: 1, toKeyVersion: 2, before: '0.00', after: '1.00' },
+    ]);
+    const untouched = (await lookup(SIX[0] as Cand)).json;
+    expect(untouched.changes).toEqual([]);
+    expect(untouched.previous).toMatchObject({ revision: 1 });
+    const wrongDob = await lookup(SIX[5] as Cand, '1990-01-01');
+    expect(wrongDob.status).toBe(404);
+    expect(JSON.stringify(wrongDob.json)).not.toContain('answer key revised');
+  });
+
   it('refuses to change or delete anything once it is staged', async () => {
     await h.loadNormalisation(SIX, 1);
     await stage(inSeconds(60));

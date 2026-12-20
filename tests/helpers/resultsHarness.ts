@@ -59,7 +59,7 @@ export interface ResultsHarness {
   adminToken(): string;
   applicantOf(cand: Cand): string;
   applicantEvent(cand: Cand): Promise<boolean>;
-  scoredEvent(cand: Cand, norm: number, keyVersion?: number): Promise<boolean>;
+  scoredEvent(cand: Cand, norm: number, keyVersion?: number, changes?: unknown[]): Promise<boolean>;
   normalisationEvent(norm: number, candidates: number): Promise<boolean>;
   keyPublishedEvent(version: number, runId: string): Promise<boolean>;
   keyAppliedEvent(runId: string, keyVersion: number, norm: number, kind?: string): Promise<boolean>;
@@ -128,7 +128,7 @@ export async function startResultsHarness(opts: { redis?: Redis; config?: Partia
     );
   };
 
-  const scoredEvent = (cand: Cand, norm: number, keyVersion = 1) =>
+  const scoredEvent = (cand: Cand, norm: number, keyVersion = 1, changes: unknown[] = []) =>
     scoring('CandidateScored', rollOf(cand.n), {
       rollNo: rollOf(cand.n),
       applicantId: applicantOf(cand),
@@ -139,6 +139,7 @@ export async function startResultsHarness(opts: { redis?: Redis; config?: Partia
       rawQuarters: cand.quarters,
       wrongAnswers: cand.wrong,
       normalisedMarks: cand.normalised,
+      changes,
     });
 
   const normalisationEvent = (norm: number, candidates: number) =>

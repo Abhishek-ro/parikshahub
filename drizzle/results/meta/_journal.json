@@ -15,6 +15,13 @@
       "when": 1797677468227,
       "tag": "0001_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797751118456,
+      "tag": "0002_staged_changes",
+      "breakpoints": true
     }
   ]
 }

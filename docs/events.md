@@ -84,7 +84,7 @@ Payload shows the fields that matter. "Used by" is what a consumer does with it.
 | `SheetScoringFailed` | sheetId | sheetId, keyVersion, reason | None. Blocks normalisation until rejected. |
 | `KeyVersionPublished` | key version | version, kind (INITIAL or REVISION), reason, shifts, runId | results tracks open key runs |
 | `NormalisationCompleted` | version | version, formula, candidates, overallMean, overallSd, keyVersions per shift | results needs it to know how many scores to expect |
-| `CandidateScored` | rollNo | rollNo, applicantId, shift, sheetId, keyVersion, normalisationVersion, rawMarks, rawQuarters, wrongAnswers, normalisedMarks | results stores one staged score per (normalisation version, roll number) |
+| `CandidateScored` | rollNo | rollNo, applicantId, shift, sheetId, keyVersion, normalisationVersion, rawMarks, rawQuarters, wrongAnswers, normalisedMarks, changes (the questions whose marks moved since the first key: questionNo, fromVersion, toVersion, beforeQuarters, afterQuarters) | results stores one staged score per (normalisation version, roll number), with the changes, so the candidate can see why their marks moved. `changes` was added later and is optional for readers, so the event is still version 1. |
 | `KeyRevisionApplied` | key version | runId, kind, keyVersion, normalisationVersion | results marks the run as done |
 | `RevisionRunFailed` | runId | runId, keyVersion | results refuses to stage until it is dealt with |
 | `ObjectionRaised` | objectionId | objectionId, applicantId, rollNo, shift, questionNo | registration keeps a small copy so it only takes a fee for a real objection |

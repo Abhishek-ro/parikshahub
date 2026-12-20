@@ -49,6 +49,7 @@ export const stagedScores = pgTable(
     rawQuarters: integer('raw_quarters').notNull(),
     wrong: integer('wrong').notNull(),
     normalised: numeric('normalised', { precision: 12, scale: 2 }).notNull(),
+    changes: jsonb('changes').notNull().default(sql`'[]'::jsonb`),
   },
   (t) => [primaryKey({ columns: [t.normVersion, t.rollNo] })],
 );
